@@ -1,3 +1,5 @@
+import { sharpenVideoOnServer } from '../api';
+
 type SharpenMode = '1080p' | '2k' | '4k';
 type MediaKind = 'image' | 'video' | null;
 
@@ -6,22 +8,21 @@ interface ModeConfig {
   label: string;
   targetMaxEdge: number;
   sharpenAmount: number;
-  videoContrast: number;
-  videoSaturate: number;
-  videoBitrate: number;
 }
 
+const MAX_VIDEO_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB
+
 const MODES: ModeConfig[] = [
-  { id: '1080p', label: '1080', targetMaxEdge: 1920, sharpenAmount: 0.7, videoContrast: 1.07, videoSaturate: 1.04, videoBitrate: 4_500_000 },
-  { id: '2k', label: '2K', targetMaxEdge: 2560, sharpenAmount: 1.05, videoContrast: 1.12, videoSaturate: 1.07, videoBitrate: 7_500_000 },
-  { id: '4k', label: '4K', targetMaxEdge: 3840, sharpenAmount: 1.35, videoContrast: 1.16, videoSaturate: 1.09, videoBitrate: 12_000_000 },
+  { id: '1080p', label: '1080', targetMaxEdge: 1920, sharpenAmount: 0.7 },
+  { id: '2k', label: '2K', targetMaxEdge: 2560, sharpenAmount: 1.05 },
+  { id: '4k', label: '4K', targetMaxEdge: 3840, sharpenAmount: 1.35 },
 ];
 
 export function mountImageSharpener(root: HTMLElement): void {
   root.innerHTML = `
     <section class="page-header">
       <h1 class="page-title">Làm Nét</h1>
-      <p class="page-subtitle">Nâng cấp độ phân giải và làm nét ảnh, video theo chuẩn 1080p, 2K, 4K trực tiếp trên trình duyệt.</p>
+      <p class="page-subtitle">Nâng cấp độ phân giải và làm nét ảnh, video theo chuẩn 1080p, 2K, 4K.</p>
     </section>
 
     <div class="sharpen-stack">
@@ -36,7 +37,7 @@ export function mountImageSharpener(root: HTMLElement): void {
             </svg>
           </div>
           <div class="dropzone-title">Chọn hoặc kéo thả ảnh / video vào đây</div>
-          <div class="dropzone-sub">Hỗ trợ PNG, JPG, WebP, MP4, WebM, MOV<span class="desktop-only"> · Có thể dán ảnh bằng <kbd>Ctrl+V</kbd></span></div>
+          <div class="dropzone-sub">Ảnh xử lý ngay trên máy · Video tối đa 50 MB (xuất MP4 chuẩn bằng ffmpeg)<span class="desktop-only"> · Dán ảnh bằng <kbd>Ctrl+V</kbd></span></div>
           <div class="dropzone-actions">
             <button type="button" id="pick-file-btn" class="btn btn-primary">Chọn ảnh / video</button>
             <button type="button" id="sample-btn" class="btn btn-secondary">Thử ảnh mẫu</button>
@@ -57,10 +58,11 @@ export function mountImageSharpener(root: HTMLElement): void {
           <div id="video-progress-row" class="status-row hidden" style="margin-top:0; justify-content:space-between;">
             <div style="display:flex; align-items:center; gap:10px;">
               <div class="spinner"></div>
-              <span id="video-progress-text">Đang xử lý video... 0%</span>
+              <span id="video-progress-text">Đang tải lên video... 0%</span>
             </div>
             <button type="button" id="cancel-video-btn" class="btn btn-secondary quality-btn">Hủy</button>
           </div>
+          <div id="sharpen-error" class="error-box hidden" style="margin-top:0;"></div>
         </div>
       </div>
 
@@ -97,22 +99,34 @@ export function mountImageSharpener(root: HTMLElement): void {
   const videoProgressRow = root.querySelector<HTMLDivElement>('#video-progress-row')!;
   const videoProgressText = root.querySelector<HTMLSpanElement>('#video-progress-text')!;
   const cancelVideoBtn = root.querySelector<HTMLButtonElement>('#cancel-video-btn')!;
+  const errorBox = root.querySelector<HTMLDivElement>('#sharpen-error')!;
   const canvas = root.querySelector<HTMLCanvasElement>('#output-canvas')!;
-  const ctx = canvas.getContext('2d')!; // GPU-accelerated context for smooth 2K/4K video
+  const ctx = canvas.getContext('2d')!;
 
   let currentMode: SharpenMode = '1080p';
   let mediaKind: MediaKind = null;
   let sourceImage: HTMLImageElement | null = null;
+  let sourceVideoFile: File | null = null;
   let sourceVideoUrl: string | null = null;
   let sourceVideoEl: HTMLVideoElement | null = null;
   let scaledOriginalData: ImageData | null = null;
   let processedImageData: ImageData | null = null;
   let originalFileName = 'media';
   let isProcessingVideo = false;
-  let cancelRequested = false;
+  let activeAbort: AbortController | null = null;
+
+  const showError = (msg: string): void => {
+    errorBox.textContent = msg;
+    errorBox.classList.remove('hidden');
+  };
+
+  const hideError = (): void => {
+    errorBox.classList.add('hidden');
+  };
 
   const cleanupVideo = (): void => {
-    cancelRequested = true;
+    activeAbort?.abort();
+    activeAbort = null;
     if (sourceVideoEl) {
       sourceVideoEl.pause();
       sourceVideoEl.removeAttribute('src');
@@ -123,14 +137,24 @@ export function mountImageSharpener(root: HTMLElement): void {
       URL.revokeObjectURL(sourceVideoUrl);
       sourceVideoUrl = null;
     }
+    sourceVideoFile = null;
     videoProgressRow.classList.add('hidden');
     isProcessingVideo = false;
   };
 
   const getActiveMode = (): ModeConfig => MODES.find((m) => m.id === currentMode) || MODES[0];
 
+  const calcOutputSize = (origW: number, origH: number, modeCfg: ModeConfig): { outW: number; outH: number; scale: number } => {
+    const maxOrig = Math.max(origW, origH);
+    const scale = maxOrig < modeCfg.targetMaxEdge ? modeCfg.targetMaxEdge / maxOrig : 1;
+    const outW = Math.round((origW * scale) / 2) * 2;
+    const outH = Math.round((origH * scale) / 2) * 2;
+    return { outW, outH, scale };
+  };
+
   const setLoadedImage = (img: HTMLImageElement, name: string): void => {
     cleanupVideo();
+    hideError();
     mediaKind = 'image';
     originalFileName = name;
     sourceImage = img;
@@ -144,8 +168,10 @@ export function mountImageSharpener(root: HTMLElement): void {
 
   const setLoadedVideo = (file: File): void => {
     cleanupVideo();
+    hideError();
     mediaKind = 'video';
     sourceImage = null;
+    sourceVideoFile = file;
     originalFileName = file.name.replace(/\.[^.]+$/, '') || 'video';
     sourceVideoUrl = URL.createObjectURL(file);
 
@@ -153,7 +179,6 @@ export function mountImageSharpener(root: HTMLElement): void {
     video.src = sourceVideoUrl;
     video.playsInline = true;
     video.preload = 'auto';
-    video.crossOrigin = 'anonymous';
     sourceVideoEl = video;
 
     video.addEventListener('loadeddata', () => {
@@ -169,7 +194,13 @@ export function mountImageSharpener(root: HTMLElement): void {
     dropzone.classList.add('hidden');
     previewStage.classList.remove('hidden');
     downloadBtn.textContent = 'Làm Nét & Tải Video';
-    downloadBtn.disabled = false;
+
+    if (file.size > MAX_VIDEO_SIZE_BYTES) {
+      downloadBtn.disabled = true;
+      showError(`Video nặng ${(file.size / 1048576).toFixed(1)} MB — vượt quá giới hạn 50 MB để xử lý trên server.`);
+    } else {
+      downloadBtn.disabled = false;
+    }
   };
 
   const loadFile = (file: File): void => {
@@ -215,15 +246,6 @@ export function mountImageSharpener(root: HTMLElement): void {
     img.src = sampleCanvas.toDataURL('image/png');
   };
 
-  const calcOutputSize = (origW: number, origH: number, modeCfg: ModeConfig): { outW: number; outH: number; scale: number } => {
-    const maxOrig = Math.max(origW, origH);
-    const scale = maxOrig < modeCfg.targetMaxEdge ? modeCfg.targetMaxEdge / maxOrig : 1;
-    // Keep even dimensions for video encoders
-    const outW = Math.round((origW * scale) / 2) * 2;
-    const outH = Math.round((origH * scale) / 2) * 2;
-    return { outW, outH, scale };
-  };
-
   const applyImageSharpen = (): void => {
     if (!sourceImage) return;
     const modeCfg = getActiveMode();
@@ -233,7 +255,6 @@ export function mountImageSharpener(root: HTMLElement): void {
 
     canvas.width = outW;
     canvas.height = outH;
-    ctx.filter = 'none';
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(sourceImage, 0, 0, outW, outH);
@@ -254,191 +275,68 @@ export function mountImageSharpener(root: HTMLElement): void {
     const origH = video.videoHeight || 720;
     const { outW, outH, scale } = calcOutputSize(origW, origH, modeCfg);
 
-    canvas.width = outW;
-    canvas.height = outH;
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.filter = `contrast(${modeCfg.videoContrast}) saturate(${modeCfg.videoSaturate})`;
-    ctx.drawImage(video, 0, 0, outW, outH);
-    ctx.filter = 'none';
+    // Display preview capped to crisp native aspect ratio
+    const previewMax = 1280;
+    const pScale = Math.max(origW, origH) > previewMax ? previewMax / Math.max(origW, origH) : 1;
+    canvas.width = Math.round(origW * pScale);
+    canvas.height = Math.round(origH * pScale);
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
     const dur = Number.isFinite(video.duration) ? `${Math.round(video.duration)}s · ` : '';
+    const sizeMb = sourceVideoFile ? `${(sourceVideoFile.size / 1048576).toFixed(1)} MB · ` : '';
     previewInfo.textContent =
       scale > 1
-        ? `Video ${dur}Gốc: ${origW}×${origH} → Xuất: ${outW}×${outH} px (${modeCfg.label})`
-        : `Video ${dur}${outW}×${outH} px (${modeCfg.label})`;
+        ? `Video ${dur}${sizeMb}Gốc: ${origW}×${origH} → Xuất: ${outW}×${outH} px (${modeCfg.label})`
+        : `Video ${dur}${sizeMb}${outW}×${outH} px (${modeCfg.label})`;
   };
 
   const processAndDownloadVideo = async (): Promise<void> => {
-    if (!sourceVideoEl || isProcessingVideo) return;
-    if (typeof MediaRecorder === 'undefined') {
-      previewInfo.textContent = 'Trình duyệt này chưa hỗ trợ xuất video trực tiếp.';
+    if (!sourceVideoFile || isProcessingVideo) return;
+    if (sourceVideoFile.size > MAX_VIDEO_SIZE_BYTES) {
+      showError('Video vượt quá giới hạn 50 MB.');
       return;
     }
 
-    const video = sourceVideoEl;
-    const modeCfg = getActiveMode();
-    const origW = video.videoWidth || 1280;
-    const origH = video.videoHeight || 720;
-    const { outW, outH } = calcOutputSize(origW, origH, modeCfg);
-
-    canvas.width = outW;
-    canvas.height = outH;
-
+    hideError();
     isProcessingVideo = true;
-    cancelRequested = false;
     downloadBtn.disabled = true;
     downloadBtn.textContent = 'Đang xử lý...';
     videoProgressRow.classList.remove('hidden');
-    videoProgressText.textContent = 'Đang xử lý video... 0%';
+    videoProgressText.textContent = 'Đang tải video lên server... 0%';
 
-    // Wait for seek to 0 to complete BEFORE creating captureStream / starting recorder
-    video.pause();
-    video.currentTime = 0;
-    await new Promise<void>((resolve) => {
-      if (video.currentTime === 0 && video.readyState >= 2) {
-        resolve();
-        return;
-      }
-      const onReady = (): void => {
-        video.removeEventListener('seeked', onReady);
-        video.removeEventListener('canplay', onReady);
-        resolve();
-      };
-      video.addEventListener('seeked', onReady, { once: true });
-      video.addEventListener('canplay', onReady, { once: true });
-    });
+    const controller = new AbortController();
+    activeAbort = controller;
 
-    // Prefer hardware-accelerated H.264 High Profile (Level 5.0/5.1) before software VP9/VP8
-    const preferredTypes = [
-      'video/mp4;codecs=avc1.640033,mp4a.40.2',
-      'video/mp4;codecs=avc1.640032,mp4a.40.2',
-      'video/webm;codecs=vp8,opus',
-      'video/webm;codecs=vp9,opus',
-      'video/mp4',
-      'video/webm',
-    ];
-    const mimeType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || '';
-    const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
-    const targetFps = modeCfg.id === '4k' ? 24 : 30;
-    const minFrameMs = 1000 / targetFps;
+    try {
+      const blob = await sharpenVideoOnServer(
+        sourceVideoFile,
+        currentMode,
+        (pct) => {
+          videoProgressText.textContent =
+            pct < 100
+              ? `Đang tải video lên server... ${pct}%`
+              : 'Đang làm nét bằng ffmpeg (vui lòng chờ)...';
+        },
+        controller.signal
+      );
 
-    // captureStream(0) + manual requestFrame() prevents duplicate frames and encoder flooding on 120/144Hz monitors
-    const canvasStream = (canvas as HTMLCanvasElement & { captureStream(fps?: number): MediaStream }).captureStream(0);
-    const canvasTrack = canvasStream.getVideoTracks()[0] as MediaStreamTrack & { requestFrame?: () => void };
-
-    const videoCapture = (video as HTMLVideoElement & { captureStream?(): MediaStream }).captureStream?.();
-    if (videoCapture) {
-      videoCapture.getAudioTracks().forEach((track) => canvasStream.addTrack(track));
-    }
-
-    const chunks: Blob[] = [];
-    const recorder = new MediaRecorder(canvasStream, {
-      ...(mimeType ? { mimeType } : {}),
-      videoBitsPerSecond: modeCfg.videoBitrate,
-    });
-    recorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) chunks.push(e.data);
-    };
-
-    const donePromise = new Promise<void>((resolve) => {
-      recorder.onstop = () => resolve();
-    });
-
-    // Configure canvas once before loop (avoid per-frame pipeline flush)
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'medium';
-    ctx.filter = `contrast(${modeCfg.videoContrast}) saturate(${modeCfg.videoSaturate})`;
-
-    let stopped = false;
-    let rafId = 0;
-    let vfcId = 0;
-    let lastDrawTime = 0;
-
-    const pushFrame = (now: number): void => {
-      if (stopped || cancelRequested) return;
-      if (now - lastDrawTime >= minFrameMs) {
-        lastDrawTime = now;
-        ctx.drawImage(video, 0, 0, outW, outH);
-        canvasTrack?.requestFrame?.();
-        if (video.duration > 0) {
-          const pct = Math.min(99, Math.round((video.currentTime / video.duration) * 100));
-          videoProgressText.textContent = `Đang xử lý video... ${pct}%`;
-        }
-      }
-    };
-
-    const rvfcVideo = video as HTMLVideoElement & {
-      requestVideoFrameCallback?: (cb: (now: number) => void) => number;
-      cancelVideoFrameCallback?: (id: number) => void;
-    };
-
-    const scheduleNextFrame = (): void => {
-      if (stopped || cancelRequested || video.ended) return;
-      if (typeof rvfcVideo.requestVideoFrameCallback === 'function') {
-        vfcId = rvfcVideo.requestVideoFrameCallback((now) => {
-          pushFrame(now);
-          scheduleNextFrame();
-        });
-      } else {
-        rafId = requestAnimationFrame((now) => {
-          pushFrame(now);
-          scheduleNextFrame();
-        });
-      }
-    };
-
-    // Draw frame 0 and start recorder without a short timeslice to avoid muxer stalls
-    ctx.drawImage(video, 0, 0, outW, outH);
-    recorder.start();
-    canvasTrack?.requestFrame?.();
-
-    const endPromise = new Promise<void>((resolve) => {
-      const onEnded = (): void => resolve();
-      const onCancelCheck = window.setInterval(() => {
-        if (cancelRequested || video.ended) {
-          window.clearInterval(onCancelCheck);
-          video.removeEventListener('ended', onEnded);
-          resolve();
-        }
-      }, 150);
-      video.addEventListener('ended', () => {
-        window.clearInterval(onCancelCheck);
-        onEnded();
-      }, { once: true });
-    });
-
-    video.muted = false;
-    await video.play();
-    scheduleNextFrame();
-
-    await endPromise;
-
-    stopped = true;
-    if (rafId) cancelAnimationFrame(rafId);
-    if (vfcId && typeof rvfcVideo.cancelVideoFrameCallback === 'function') {
-      rvfcVideo.cancelVideoFrameCallback(vfcId);
-    }
-    ctx.filter = 'none';
-    video.pause();
-    if (recorder.state !== 'inactive') recorder.stop();
-    await donePromise;
-
-    videoProgressRow.classList.add('hidden');
-    isProcessingVideo = false;
-    downloadBtn.disabled = false;
-    downloadBtn.textContent = 'Làm Nét & Tải Video';
-
-    if (!cancelRequested && chunks.length > 0) {
-      const blob = new Blob(chunks, { type: mimeType || 'video/webm' });
       const blobUrl = URL.createObjectURL(blob);
       const link = document.createElement('a');
-      link.download = `${originalFileName}_${currentMode}.${ext}`;
+      link.download = `${originalFileName}_${currentMode}.mp4`;
       link.href = blobUrl;
       link.click();
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+    } catch (err) {
+      if ((err as { name?: string })?.name !== 'AbortError') {
+        showError(err instanceof Error ? err.message : 'Xử lý video thất bại. Vui lòng thử lại.');
+      }
+    } finally {
+      activeAbort = null;
+      isProcessingVideo = false;
+      videoProgressRow.classList.add('hidden');
+      downloadBtn.disabled = false;
+      downloadBtn.textContent = 'Làm Nét & Tải Video';
     }
-    cancelRequested = false;
   };
 
   modeGrid.addEventListener('click', (e) => {
@@ -453,7 +351,7 @@ export function mountImageSharpener(root: HTMLElement): void {
   });
 
   cancelVideoBtn.addEventListener('click', () => {
-    cancelRequested = true;
+    activeAbort?.abort();
   });
 
   pickFileBtn.addEventListener('click', (e) => {

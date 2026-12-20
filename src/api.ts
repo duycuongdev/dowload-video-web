@@ -49,3 +49,55 @@ export function cancelDownload(jobId: string): Promise<{ ok: boolean }> {
 export function getPreviewUrl(sourceUrl: string): string {
   return `${API_BASE}/preview?url=${encodeURIComponent(sourceUrl)}`;
 }
+
+export function sharpenVideoOnServer(
+  file: File,
+  mode: '1080p' | '2k' | '4k',
+  onUploadProgress: (percent: number) => void,
+  signal: AbortSignal
+): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${API_BASE}/sharpen-video`);
+    xhr.responseType = 'blob';
+
+    const onAbort = (): void => {
+      xhr.abort();
+      reject(new DOMException('Cancelled', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) {
+        onUploadProgress(Math.round((e.loaded / e.total) * 100));
+      }
+    };
+
+    xhr.onload = async () => {
+      signal.removeEventListener('abort', onAbort);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(xhr.response as Blob);
+        return;
+      }
+      let message = 'Xử lý video thất bại. Vui lòng thử lại.';
+      try {
+        const text = await (xhr.response as Blob).text();
+        const json = JSON.parse(text) as { error?: string };
+        if (json.error) message = json.error;
+      } catch {
+        // ignore parse error
+      }
+      reject(new Error(message));
+    };
+
+    xhr.onerror = () => {
+      signal.removeEventListener('abort', onAbort);
+      reject(new Error('Lỗi kết nối tới server. Vui lòng thử lại.'));
+    };
+
+    const formData = new FormData();
+    formData.append('video', file);
+    formData.append('mode', mode);
+    xhr.send(formData);
+  });
+}
