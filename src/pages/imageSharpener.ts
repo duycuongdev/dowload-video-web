@@ -12,9 +12,9 @@ interface ModeConfig {
 }
 
 const MODES: ModeConfig[] = [
-  { id: '1080p', label: '1080', targetMaxEdge: 1920, sharpenAmount: 0.7, videoContrast: 1.07, videoSaturate: 1.04, videoBitrate: 6_000_000 },
-  { id: '2k', label: '2K', targetMaxEdge: 2560, sharpenAmount: 1.05, videoContrast: 1.12, videoSaturate: 1.07, videoBitrate: 10_000_000 },
-  { id: '4k', label: '4K', targetMaxEdge: 3840, sharpenAmount: 1.35, videoContrast: 1.16, videoSaturate: 1.09, videoBitrate: 16_000_000 },
+  { id: '1080p', label: '1080', targetMaxEdge: 1920, sharpenAmount: 0.7, videoContrast: 1.07, videoSaturate: 1.04, videoBitrate: 4_500_000 },
+  { id: '2k', label: '2K', targetMaxEdge: 2560, sharpenAmount: 1.05, videoContrast: 1.12, videoSaturate: 1.07, videoBitrate: 7_500_000 },
+  { id: '4k', label: '4K', targetMaxEdge: 3840, sharpenAmount: 1.35, videoContrast: 1.16, videoSaturate: 1.09, videoBitrate: 12_000_000 },
 ];
 
 export function mountImageSharpener(root: HTMLElement): void {
@@ -292,30 +292,41 @@ export function mountImageSharpener(root: HTMLElement): void {
     videoProgressRow.classList.remove('hidden');
     videoProgressText.textContent = 'Đang xử lý video... 0%';
 
-    // Use a codec/profile that actually supports 2K/4K resolutions.
-    // H.264 Baseline Level 3.0 (avc1.42E01E) caps out below 2K/4K and produces black frames.
-    const preferredTypes =
-      modeCfg.id === '4k'
-        ? [
-            'video/webm;codecs=vp9,opus',
-            'video/mp4;codecs=avc1.640033,mp4a.40.2',
-            'video/webm;codecs=vp8,opus',
-            'video/webm',
-          ]
-        : [
-            'video/mp4;codecs=avc1.640032,mp4a.40.2',
-            'video/mp4;codecs=avc1.640028,mp4a.40.2',
-            'video/webm;codecs=vp9,opus',
-            'video/webm;codecs=vp8,opus',
-            'video/mp4',
-            'video/webm',
-          ];
+    // Wait for seek to 0 to complete BEFORE creating captureStream / starting recorder
+    video.pause();
+    video.currentTime = 0;
+    await new Promise<void>((resolve) => {
+      if (video.currentTime === 0 && video.readyState >= 2) {
+        resolve();
+        return;
+      }
+      const onReady = (): void => {
+        video.removeEventListener('seeked', onReady);
+        video.removeEventListener('canplay', onReady);
+        resolve();
+      };
+      video.addEventListener('seeked', onReady, { once: true });
+      video.addEventListener('canplay', onReady, { once: true });
+    });
+
+    // Prefer hardware-accelerated H.264 High Profile (Level 5.0/5.1) before software VP9/VP8
+    const preferredTypes = [
+      'video/mp4;codecs=avc1.640033,mp4a.40.2',
+      'video/mp4;codecs=avc1.640032,mp4a.40.2',
+      'video/webm;codecs=vp8,opus',
+      'video/webm;codecs=vp9,opus',
+      'video/mp4',
+      'video/webm',
+    ];
     const mimeType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || '';
     const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
     const targetFps = modeCfg.id === '4k' ? 24 : 30;
+    const minFrameMs = 1000 / targetFps;
 
-    const canvasStream = (canvas as HTMLCanvasElement & { captureStream(fps?: number): MediaStream }).captureStream(targetFps);
-    // Attach audio track from source video if browser supports captureStream
+    // captureStream(0) + manual requestFrame() prevents duplicate frames and encoder flooding on 120/144Hz monitors
+    const canvasStream = (canvas as HTMLCanvasElement & { captureStream(fps?: number): MediaStream }).captureStream(0);
+    const canvasTrack = canvasStream.getVideoTracks()[0] as MediaStreamTrack & { requestFrame?: () => void };
+
     const videoCapture = (video as HTMLVideoElement & { captureStream?(): MediaStream }).captureStream?.();
     if (videoCapture) {
       videoCapture.getAudioTracks().forEach((track) => canvasStream.addTrack(track));
@@ -334,47 +345,80 @@ export function mountImageSharpener(root: HTMLElement): void {
       recorder.onstop = () => resolve();
     });
 
-    video.currentTime = 0;
-    await new Promise<void>((resolve) => {
-      if (video.readyState >= 2) resolve();
-      else video.addEventListener('canplay', () => resolve(), { once: true });
-    });
-
-    // Set filter once before the draw loop so the browser does not flush the pipeline every frame
+    // Configure canvas once before loop (avoid per-frame pipeline flush)
     ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
+    ctx.imageSmoothingQuality = 'medium';
     ctx.filter = `contrast(${modeCfg.videoContrast}) saturate(${modeCfg.videoSaturate})`;
-    ctx.drawImage(video, 0, 0, outW, outH); // pre-draw frame 0 before starting recorder
 
+    let stopped = false;
     let rafId = 0;
-    const drawLoop = (): void => {
-      if (cancelRequested || video.paused || video.ended) return;
-      ctx.drawImage(video, 0, 0, outW, outH);
+    let vfcId = 0;
+    let lastDrawTime = 0;
 
-      if (video.duration > 0) {
-        const pct = Math.min(99, Math.round((video.currentTime / video.duration) * 100));
-        videoProgressText.textContent = `Đang xử lý video... ${pct}%`;
+    const pushFrame = (now: number): void => {
+      if (stopped || cancelRequested) return;
+      if (now - lastDrawTime >= minFrameMs) {
+        lastDrawTime = now;
+        ctx.drawImage(video, 0, 0, outW, outH);
+        canvasTrack?.requestFrame?.();
+        if (video.duration > 0) {
+          const pct = Math.min(99, Math.round((video.currentTime / video.duration) * 100));
+          videoProgressText.textContent = `Đang xử lý video... ${pct}%`;
+        }
       }
-      rafId = requestAnimationFrame(drawLoop);
     };
 
-    recorder.start(250);
-    video.muted = false;
-    await video.play();
-    drawLoop();
+    const rvfcVideo = video as HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: (now: number) => void) => number;
+      cancelVideoFrameCallback?: (id: number) => void;
+    };
 
-    await new Promise<void>((resolve) => {
-      const checkEnd = (): void => {
+    const scheduleNextFrame = (): void => {
+      if (stopped || cancelRequested || video.ended) return;
+      if (typeof rvfcVideo.requestVideoFrameCallback === 'function') {
+        vfcId = rvfcVideo.requestVideoFrameCallback((now) => {
+          pushFrame(now);
+          scheduleNextFrame();
+        });
+      } else {
+        rafId = requestAnimationFrame((now) => {
+          pushFrame(now);
+          scheduleNextFrame();
+        });
+      }
+    };
+
+    // Draw frame 0 and start recorder without a short timeslice to avoid muxer stalls
+    ctx.drawImage(video, 0, 0, outW, outH);
+    recorder.start();
+    canvasTrack?.requestFrame?.();
+
+    const endPromise = new Promise<void>((resolve) => {
+      const onEnded = (): void => resolve();
+      const onCancelCheck = window.setInterval(() => {
         if (cancelRequested || video.ended) {
+          window.clearInterval(onCancelCheck);
+          video.removeEventListener('ended', onEnded);
           resolve();
-          return;
         }
-        setTimeout(checkEnd, 120);
-      };
-      checkEnd();
+      }, 150);
+      video.addEventListener('ended', () => {
+        window.clearInterval(onCancelCheck);
+        onEnded();
+      }, { once: true });
     });
 
-    cancelAnimationFrame(rafId);
+    video.muted = false;
+    await video.play();
+    scheduleNextFrame();
+
+    await endPromise;
+
+    stopped = true;
+    if (rafId) cancelAnimationFrame(rafId);
+    if (vfcId && typeof rvfcVideo.cancelVideoFrameCallback === 'function') {
+      rvfcVideo.cancelVideoFrameCallback(vfcId);
+    }
     ctx.filter = 'none';
     video.pause();
     if (recorder.state !== 'inactive') recorder.stop();
