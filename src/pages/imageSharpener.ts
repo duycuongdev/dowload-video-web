@@ -1,28 +1,32 @@
 type SharpenMode = '1080p' | '2k' | '4k';
+type MediaKind = 'image' | 'video' | null;
 
 interface ModeConfig {
   id: SharpenMode;
   label: string;
   targetMaxEdge: number;
   sharpenAmount: number;
+  videoContrast: number;
+  videoSaturate: number;
+  videoBitrate: number;
 }
 
 const MODES: ModeConfig[] = [
-  { id: '1080p', label: '1080', targetMaxEdge: 1920, sharpenAmount: 0.7 },
-  { id: '2k', label: '2K', targetMaxEdge: 2560, sharpenAmount: 1.05 },
-  { id: '4k', label: '4K', targetMaxEdge: 3840, sharpenAmount: 1.35 },
+  { id: '1080p', label: '1080', targetMaxEdge: 1920, sharpenAmount: 0.7, videoContrast: 1.07, videoSaturate: 1.04, videoBitrate: 8_000_000 },
+  { id: '2k', label: '2K', targetMaxEdge: 2560, sharpenAmount: 1.05, videoContrast: 1.12, videoSaturate: 1.07, videoBitrate: 14_000_000 },
+  { id: '4k', label: '4K', targetMaxEdge: 3840, sharpenAmount: 1.35, videoContrast: 1.16, videoSaturate: 1.09, videoBitrate: 22_000_000 },
 ];
 
 export function mountImageSharpener(root: HTMLElement): void {
   root.innerHTML = `
     <section class="page-header">
-      <h1 class="page-title">Làm Nét Ảnh</h1>
-      <p class="page-subtitle">Nâng cấp độ phân giải và làm nét ảnh theo chuẩn 1080p, 2K, 4K trực tiếp trên trình duyệt.</p>
+      <h1 class="page-title">Làm Nét</h1>
+      <p class="page-subtitle">Nâng cấp độ phân giải và làm nét ảnh, video theo chuẩn 1080p, 2K, 4K trực tiếp trên trình duyệt.</p>
     </section>
 
     <div class="sharpen-stack">
       <div class="card dropzone-card">
-        <input type="file" id="file-input" accept="image/*" class="hidden" />
+        <input type="file" id="file-input" accept="image/*,video/*" class="hidden" />
         <div id="dropzone" class="dropzone">
           <div class="dropzone-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -31,10 +35,10 @@ export function mountImageSharpener(root: HTMLElement): void {
               <polyline points="21 15 16 10 5 21"></polyline>
             </svg>
           </div>
-          <div class="dropzone-title">Chọn hoặc kéo thả ảnh vào đây</div>
-          <div class="dropzone-sub">Hỗ trợ PNG, JPG, WebP<span class="desktop-only"> · Có thể dán ảnh trực tiếp bằng <kbd>Ctrl+V</kbd></span></div>
+          <div class="dropzone-title">Chọn hoặc kéo thả ảnh / video vào đây</div>
+          <div class="dropzone-sub">Hỗ trợ PNG, JPG, WebP, MP4, WebM, MOV<span class="desktop-only"> · Có thể dán ảnh bằng <kbd>Ctrl+V</kbd></span></div>
           <div class="dropzone-actions">
-            <button type="button" id="pick-file-btn" class="btn btn-primary">Chọn ảnh từ máy</button>
+            <button type="button" id="pick-file-btn" class="btn btn-primary">Chọn ảnh / video</button>
             <button type="button" id="sample-btn" class="btn btn-secondary">Thử ảnh mẫu</button>
           </div>
         </div>
@@ -44,11 +48,18 @@ export function mountImageSharpener(root: HTMLElement): void {
             <span id="preview-info" class="preview-info"></span>
             <div style="display:flex; gap:8px;">
               <button type="button" id="compare-btn" class="btn btn-secondary quality-btn">Giữ để xem ảnh gốc</button>
-              <button type="button" id="change-img-btn" class="btn btn-secondary quality-btn">Đổi ảnh khác</button>
+              <button type="button" id="change-img-btn" class="btn btn-secondary quality-btn">Đổi file khác</button>
             </div>
           </div>
           <div class="canvas-wrap">
             <canvas id="output-canvas"></canvas>
+          </div>
+          <div id="video-progress-row" class="status-row hidden" style="margin-top:0; justify-content:space-between;">
+            <div style="display:flex; align-items:center; gap:10px;">
+              <div class="spinner"></div>
+              <span id="video-progress-text">Đang xử lý video... 0%</span>
+            </div>
+            <button type="button" id="cancel-video-btn" class="btn btn-secondary quality-btn">Hủy</button>
           </div>
         </div>
       </div>
@@ -83,25 +94,89 @@ export function mountImageSharpener(root: HTMLElement): void {
   const previewInfo = root.querySelector<HTMLSpanElement>('#preview-info')!;
   const compareBtn = root.querySelector<HTMLButtonElement>('#compare-btn')!;
   const changeImgBtn = root.querySelector<HTMLButtonElement>('#change-img-btn')!;
+  const videoProgressRow = root.querySelector<HTMLDivElement>('#video-progress-row')!;
+  const videoProgressText = root.querySelector<HTMLSpanElement>('#video-progress-text')!;
+  const cancelVideoBtn = root.querySelector<HTMLButtonElement>('#cancel-video-btn')!;
   const canvas = root.querySelector<HTMLCanvasElement>('#output-canvas')!;
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
 
   let currentMode: SharpenMode = '1080p';
+  let mediaKind: MediaKind = null;
   let sourceImage: HTMLImageElement | null = null;
+  let sourceVideoUrl: string | null = null;
+  let sourceVideoEl: HTMLVideoElement | null = null;
   let scaledOriginalData: ImageData | null = null;
   let processedImageData: ImageData | null = null;
-  let originalFileName = 'image';
+  let originalFileName = 'media';
+  let isProcessingVideo = false;
+  let cancelRequested = false;
+
+  const cleanupVideo = (): void => {
+    cancelRequested = true;
+    if (sourceVideoEl) {
+      sourceVideoEl.pause();
+      sourceVideoEl.removeAttribute('src');
+      sourceVideoEl.load();
+      sourceVideoEl = null;
+    }
+    if (sourceVideoUrl) {
+      URL.revokeObjectURL(sourceVideoUrl);
+      sourceVideoUrl = null;
+    }
+    videoProgressRow.classList.add('hidden');
+    isProcessingVideo = false;
+  };
+
+  const getActiveMode = (): ModeConfig => MODES.find((m) => m.id === currentMode) || MODES[0];
 
   const setLoadedImage = (img: HTMLImageElement, name: string): void => {
+    cleanupVideo();
+    mediaKind = 'image';
     originalFileName = name;
     sourceImage = img;
+    compareBtn.classList.remove('hidden');
     dropzone.classList.add('hidden');
     previewStage.classList.remove('hidden');
+    downloadBtn.textContent = 'Tải Ảnh Đã Làm Nét';
     downloadBtn.disabled = false;
-    applySharpen();
+    applyImageSharpen();
+  };
+
+  const setLoadedVideo = (file: File): void => {
+    cleanupVideo();
+    mediaKind = 'video';
+    sourceImage = null;
+    originalFileName = file.name.replace(/\.[^.]+$/, '') || 'video';
+    sourceVideoUrl = URL.createObjectURL(file);
+
+    const video = document.createElement('video');
+    video.src = sourceVideoUrl;
+    video.playsInline = true;
+    video.preload = 'auto';
+    video.crossOrigin = 'anonymous';
+    sourceVideoEl = video;
+
+    video.addEventListener('loadeddata', () => {
+      video.currentTime = Math.min(0.1, video.duration || 0);
+    }, { once: true });
+
+    video.addEventListener('seeked', () => {
+      if (isProcessingVideo) return;
+      renderVideoFramePreview(video);
+    }, { once: true });
+
+    compareBtn.classList.add('hidden');
+    dropzone.classList.add('hidden');
+    previewStage.classList.remove('hidden');
+    downloadBtn.textContent = 'Làm Nét & Tải Video';
+    downloadBtn.disabled = false;
   };
 
   const loadFile = (file: File): void => {
+    if (file.type.startsWith('video/')) {
+      setLoadedVideo(file);
+      return;
+    }
     if (!file.type.startsWith('image/')) return;
     const baseName = file.name.replace(/\.[^.]+$/, '') || 'image';
 
@@ -140,20 +215,25 @@ export function mountImageSharpener(root: HTMLElement): void {
     img.src = sampleCanvas.toDataURL('image/png');
   };
 
-  const applySharpen = (): void => {
-    if (!sourceImage) return;
-    const modeCfg = MODES.find((m) => m.id === currentMode) || MODES[0];
+  const calcOutputSize = (origW: number, origH: number, modeCfg: ModeConfig): { outW: number; outH: number; scale: number } => {
+    const maxOrig = Math.max(origW, origH);
+    const scale = maxOrig < modeCfg.targetMaxEdge ? modeCfg.targetMaxEdge / maxOrig : 1;
+    // Keep even dimensions for video encoders
+    const outW = Math.round((origW * scale) / 2) * 2;
+    const outH = Math.round((origH * scale) / 2) * 2;
+    return { outW, outH, scale };
+  };
 
+  const applyImageSharpen = (): void => {
+    if (!sourceImage) return;
+    const modeCfg = getActiveMode();
     const origW = sourceImage.naturalWidth;
     const origH = sourceImage.naturalHeight;
-    const maxOrig = Math.max(origW, origH);
-
-    const scale = maxOrig < modeCfg.targetMaxEdge ? modeCfg.targetMaxEdge / maxOrig : 1;
-    const outW = Math.round(origW * scale);
-    const outH = Math.round(origH * scale);
+    const { outW, outH, scale } = calcOutputSize(origW, origH, modeCfg);
 
     canvas.width = outW;
     canvas.height = outH;
+    ctx.filter = 'none';
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(sourceImage, 0, 0, outW, outH);
@@ -168,13 +248,154 @@ export function mountImageSharpener(root: HTMLElement): void {
     ctx.putImageData(processedImageData, 0, 0);
   };
 
+  const renderVideoFramePreview = (video: HTMLVideoElement): void => {
+    const modeCfg = getActiveMode();
+    const origW = video.videoWidth || 1280;
+    const origH = video.videoHeight || 720;
+    const { outW, outH, scale } = calcOutputSize(origW, origH, modeCfg);
+
+    canvas.width = outW;
+    canvas.height = outH;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.filter = `contrast(${modeCfg.videoContrast}) saturate(${modeCfg.videoSaturate})`;
+    ctx.drawImage(video, 0, 0, outW, outH);
+    ctx.filter = 'none';
+
+    const dur = Number.isFinite(video.duration) ? `${Math.round(video.duration)}s · ` : '';
+    previewInfo.textContent =
+      scale > 1
+        ? `Video ${dur}Gốc: ${origW}×${origH} → Xuất: ${outW}×${outH} px (${modeCfg.label})`
+        : `Video ${dur}${outW}×${outH} px (${modeCfg.label})`;
+  };
+
+  const processAndDownloadVideo = async (): Promise<void> => {
+    if (!sourceVideoEl || isProcessingVideo) return;
+    if (typeof MediaRecorder === 'undefined') {
+      previewInfo.textContent = 'Trình duyệt này chưa hỗ trợ xuất video trực tiếp.';
+      return;
+    }
+
+    const video = sourceVideoEl;
+    const modeCfg = getActiveMode();
+    const origW = video.videoWidth || 1280;
+    const origH = video.videoHeight || 720;
+    const { outW, outH } = calcOutputSize(origW, origH, modeCfg);
+
+    canvas.width = outW;
+    canvas.height = outH;
+
+    isProcessingVideo = true;
+    cancelRequested = false;
+    downloadBtn.disabled = true;
+    downloadBtn.textContent = 'Đang xử lý...';
+    videoProgressRow.classList.remove('hidden');
+    videoProgressText.textContent = 'Đang xử lý video... 0%';
+
+    // Prefer MP4 if browser supports it, else WebM
+    const preferredTypes = [
+      'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+      'video/mp4',
+      'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=vp8,opus',
+      'video/webm',
+    ];
+    const mimeType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || '';
+    const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
+
+    const canvasStream = (canvas as HTMLCanvasElement & { captureStream(fps?: number): MediaStream }).captureStream(30);
+    // Attach audio track from source video if browser supports captureStream
+    const videoCapture = (video as HTMLVideoElement & { captureStream?(): MediaStream }).captureStream?.();
+    if (videoCapture) {
+      videoCapture.getAudioTracks().forEach((track) => canvasStream.addTrack(track));
+    }
+
+    const chunks: Blob[] = [];
+    const recorder = new MediaRecorder(canvasStream, {
+      ...(mimeType ? { mimeType } : {}),
+      videoBitsPerSecond: modeCfg.videoBitrate,
+    });
+    recorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) chunks.push(e.data);
+    };
+
+    const donePromise = new Promise<void>((resolve) => {
+      recorder.onstop = () => resolve();
+    });
+
+    video.currentTime = 0;
+    await new Promise<void>((resolve) => {
+      if (video.readyState >= 2) resolve();
+      else video.addEventListener('canplay', () => resolve(), { once: true });
+    });
+
+    let rafId = 0;
+    const drawLoop = (): void => {
+      if (cancelRequested || video.paused || video.ended) return;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.filter = `contrast(${modeCfg.videoContrast}) saturate(${modeCfg.videoSaturate})`;
+      ctx.drawImage(video, 0, 0, outW, outH);
+      ctx.filter = 'none';
+
+      if (video.duration > 0) {
+        const pct = Math.min(99, Math.round((video.currentTime / video.duration) * 100));
+        videoProgressText.textContent = `Đang xử lý video... ${pct}%`;
+      }
+      rafId = requestAnimationFrame(drawLoop);
+    };
+
+    recorder.start(250);
+    video.muted = false;
+    await video.play();
+    drawLoop();
+
+    await new Promise<void>((resolve) => {
+      const checkEnd = (): void => {
+        if (cancelRequested || video.ended) {
+          resolve();
+          return;
+        }
+        setTimeout(checkEnd, 120);
+      };
+      checkEnd();
+    });
+
+    cancelAnimationFrame(rafId);
+    video.pause();
+    if (recorder.state !== 'inactive') recorder.stop();
+    await donePromise;
+
+    videoProgressRow.classList.add('hidden');
+    isProcessingVideo = false;
+    downloadBtn.disabled = false;
+    downloadBtn.textContent = 'Làm Nét & Tải Video';
+
+    if (!cancelRequested && chunks.length > 0) {
+      const blob = new Blob(chunks, { type: mimeType || 'video/webm' });
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.download = `${originalFileName}_${currentMode}.${ext}`;
+      link.href = blobUrl;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+    }
+    cancelRequested = false;
+  };
+
   modeGrid.addEventListener('click', (e) => {
+    if (isProcessingVideo) return;
     const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('.mode-pill');
     if (!btn) return;
     modeGrid.querySelectorAll('.mode-pill').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
     currentMode = btn.dataset.mode as SharpenMode;
-    applySharpen();
+    if (mediaKind === 'image') applyImageSharpen();
+    else if (mediaKind === 'video' && sourceVideoEl) renderVideoFramePreview(sourceVideoEl);
+  });
+
+  cancelVideoBtn.addEventListener('click', () => {
+    cancelRequested = true;
   });
 
   pickFileBtn.addEventListener('click', (e) => {
@@ -188,7 +409,9 @@ export function mountImageSharpener(root: HTMLElement): void {
   });
 
   dropzone.addEventListener('click', () => fileInput.click());
-  changeImgBtn.addEventListener('click', () => fileInput.click());
+  changeImgBtn.addEventListener('click', () => {
+    if (!isProcessingVideo) fileInput.click();
+  });
 
   fileInput.addEventListener('change', () => {
     const file = fileInput.files?.[0];
@@ -213,7 +436,7 @@ export function mountImageSharpener(root: HTMLElement): void {
   });
 
   window.addEventListener('paste', (e) => {
-    if (!root.contains(dropzone)) return;
+    if (!root.contains(dropzone) || isProcessingVideo) return;
     const items = e.clipboardData?.items;
     if (!items) return;
     for (const item of items) {
@@ -226,11 +449,11 @@ export function mountImageSharpener(root: HTMLElement): void {
   });
 
   const showOriginal = (): void => {
-    if (scaledOriginalData) ctx.putImageData(scaledOriginalData, 0, 0);
+    if (mediaKind === 'image' && scaledOriginalData) ctx.putImageData(scaledOriginalData, 0, 0);
   };
 
   const showProcessed = (): void => {
-    if (processedImageData) ctx.putImageData(processedImageData, 0, 0);
+    if (mediaKind === 'image' && processedImageData) ctx.putImageData(processedImageData, 0, 0);
   };
 
   compareBtn.addEventListener('mousedown', showOriginal);
@@ -243,6 +466,10 @@ export function mountImageSharpener(root: HTMLElement): void {
   compareBtn.addEventListener('touchend', showProcessed);
 
   downloadBtn.addEventListener('click', () => {
+    if (mediaKind === 'video') {
+      void processAndDownloadVideo();
+      return;
+    }
     if (!processedImageData) return;
     const link = document.createElement('a');
     link.download = `${originalFileName}_${currentMode}.png`;
