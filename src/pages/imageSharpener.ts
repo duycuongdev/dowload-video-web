@@ -12,9 +12,9 @@ interface ModeConfig {
 }
 
 const MODES: ModeConfig[] = [
-  { id: '1080p', label: '1080', targetMaxEdge: 1920, sharpenAmount: 0.7, videoContrast: 1.07, videoSaturate: 1.04, videoBitrate: 8_000_000 },
-  { id: '2k', label: '2K', targetMaxEdge: 2560, sharpenAmount: 1.05, videoContrast: 1.12, videoSaturate: 1.07, videoBitrate: 14_000_000 },
-  { id: '4k', label: '4K', targetMaxEdge: 3840, sharpenAmount: 1.35, videoContrast: 1.16, videoSaturate: 1.09, videoBitrate: 22_000_000 },
+  { id: '1080p', label: '1080', targetMaxEdge: 1920, sharpenAmount: 0.7, videoContrast: 1.07, videoSaturate: 1.04, videoBitrate: 6_000_000 },
+  { id: '2k', label: '2K', targetMaxEdge: 2560, sharpenAmount: 1.05, videoContrast: 1.12, videoSaturate: 1.07, videoBitrate: 10_000_000 },
+  { id: '4k', label: '4K', targetMaxEdge: 3840, sharpenAmount: 1.35, videoContrast: 1.16, videoSaturate: 1.09, videoBitrate: 16_000_000 },
 ];
 
 export function mountImageSharpener(root: HTMLElement): void {
@@ -98,7 +98,7 @@ export function mountImageSharpener(root: HTMLElement): void {
   const videoProgressText = root.querySelector<HTMLSpanElement>('#video-progress-text')!;
   const cancelVideoBtn = root.querySelector<HTMLButtonElement>('#cancel-video-btn')!;
   const canvas = root.querySelector<HTMLCanvasElement>('#output-canvas')!;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+  const ctx = canvas.getContext('2d')!; // GPU-accelerated context for smooth 2K/4K video
 
   let currentMode: SharpenMode = '1080p';
   let mediaKind: MediaKind = null;
@@ -292,18 +292,29 @@ export function mountImageSharpener(root: HTMLElement): void {
     videoProgressRow.classList.remove('hidden');
     videoProgressText.textContent = 'Đang xử lý video... 0%';
 
-    // Prefer MP4 if browser supports it, else WebM
-    const preferredTypes = [
-      'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
-      'video/mp4',
-      'video/webm;codecs=vp9,opus',
-      'video/webm;codecs=vp8,opus',
-      'video/webm',
-    ];
+    // Use a codec/profile that actually supports 2K/4K resolutions.
+    // H.264 Baseline Level 3.0 (avc1.42E01E) caps out below 2K/4K and produces black frames.
+    const preferredTypes =
+      modeCfg.id === '4k'
+        ? [
+            'video/webm;codecs=vp9,opus',
+            'video/mp4;codecs=avc1.640033,mp4a.40.2',
+            'video/webm;codecs=vp8,opus',
+            'video/webm',
+          ]
+        : [
+            'video/mp4;codecs=avc1.640032,mp4a.40.2',
+            'video/mp4;codecs=avc1.640028,mp4a.40.2',
+            'video/webm;codecs=vp9,opus',
+            'video/webm;codecs=vp8,opus',
+            'video/mp4',
+            'video/webm',
+          ];
     const mimeType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || '';
     const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
+    const targetFps = modeCfg.id === '4k' ? 24 : 30;
 
-    const canvasStream = (canvas as HTMLCanvasElement & { captureStream(fps?: number): MediaStream }).captureStream(30);
+    const canvasStream = (canvas as HTMLCanvasElement & { captureStream(fps?: number): MediaStream }).captureStream(targetFps);
     // Attach audio track from source video if browser supports captureStream
     const videoCapture = (video as HTMLVideoElement & { captureStream?(): MediaStream }).captureStream?.();
     if (videoCapture) {
@@ -329,14 +340,16 @@ export function mountImageSharpener(root: HTMLElement): void {
       else video.addEventListener('canplay', () => resolve(), { once: true });
     });
 
+    // Set filter once before the draw loop so the browser does not flush the pipeline every frame
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.filter = `contrast(${modeCfg.videoContrast}) saturate(${modeCfg.videoSaturate})`;
+    ctx.drawImage(video, 0, 0, outW, outH); // pre-draw frame 0 before starting recorder
+
     let rafId = 0;
     const drawLoop = (): void => {
       if (cancelRequested || video.paused || video.ended) return;
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
-      ctx.filter = `contrast(${modeCfg.videoContrast}) saturate(${modeCfg.videoSaturate})`;
       ctx.drawImage(video, 0, 0, outW, outH);
-      ctx.filter = 'none';
 
       if (video.duration > 0) {
         const pct = Math.min(99, Math.round((video.currentTime / video.duration) * 100));
@@ -362,6 +375,7 @@ export function mountImageSharpener(root: HTMLElement): void {
     });
 
     cancelAnimationFrame(rafId);
+    ctx.filter = 'none';
     video.pause();
     if (recorder.state !== 'inactive') recorder.stop();
     await donePromise;
