@@ -273,7 +273,7 @@ export function mountImageSharpener(root: HTMLElement): void {
     const modeCfg = getActiveMode();
     const origW = video.videoWidth || 1280;
     const origH = video.videoHeight || 720;
-    const { outW, outH, scale } = calcOutputSize(origW, origH, modeCfg);
+    const { outW, outH } = calcOutputSize(origW, origH, modeCfg);
 
     // Display preview capped to crisp native aspect ratio
     const previewMax = 1280;
@@ -284,10 +284,25 @@ export function mountImageSharpener(root: HTMLElement): void {
 
     const dur = Number.isFinite(video.duration) ? `${Math.round(video.duration)}s · ` : '';
     const sizeMb = sourceVideoFile ? `${(sourceVideoFile.size / 1048576).toFixed(1)} MB · ` : '';
-    previewInfo.textContent =
-      scale > 1
-        ? `Video ${dur}${sizeMb}Gốc: ${origW}×${origH} → Xuất: ${outW}×${outH} px (${modeCfg.label})`
-        : `Video ${dur}${sizeMb}${outW}×${outH} px (${modeCfg.label})`;
+    const alreadyAtTarget = Math.max(origW, origH) >= modeCfg.targetMaxEdge;
+
+    if (sourceVideoFile && sourceVideoFile.size > MAX_VIDEO_SIZE_BYTES) {
+      previewInfo.textContent = `Video ${dur}${sizeMb}${origW}×${origH} px`;
+      downloadBtn.disabled = true;
+      showError(`Video nặng ${(sourceVideoFile.size / 1048576).toFixed(1)} MB — vượt quá giới hạn 50 MB để xử lý trên server.`);
+      return;
+    }
+
+    if (alreadyAtTarget) {
+      previewInfo.textContent = `Video ${dur}${sizeMb}${origW}×${origH} px (Đã đạt chuẩn ${modeCfg.label})`;
+      downloadBtn.disabled = true;
+      showError(`Video gốc đã đạt hoặc vượt chuẩn ${modeCfg.label} (${origW}×${origH} px), không cần nâng cấp thêm. Hãy chọn chế độ cao hơn.`);
+      return;
+    }
+
+    hideError();
+    downloadBtn.disabled = false;
+    previewInfo.textContent = `Video ${dur}${sizeMb}Gốc: ${origW}×${origH} → Xuất: ${outW}×${outH} px (${modeCfg.label})`;
   };
 
   const processAndDownloadVideo = async (): Promise<void> => {
@@ -295,6 +310,15 @@ export function mountImageSharpener(root: HTMLElement): void {
     if (sourceVideoFile.size > MAX_VIDEO_SIZE_BYTES) {
       showError('Video vượt quá giới hạn 50 MB.');
       return;
+    }
+    if (sourceVideoEl) {
+      const modeCfg = getActiveMode();
+      const origW = sourceVideoEl.videoWidth || 0;
+      const origH = sourceVideoEl.videoHeight || 0;
+      if (Math.max(origW, origH) >= modeCfg.targetMaxEdge) {
+        showError(`Video gốc đã đạt hoặc vượt chuẩn ${modeCfg.label} (${origW}×${origH} px), không cần nâng cấp thêm.`);
+        return;
+      }
     }
 
     hideError();
