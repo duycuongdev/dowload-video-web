@@ -1,19 +1,110 @@
-import { API_BASE } from './config';
+import { API_BASE, detectPlatformId } from './config';
 import type { VideoInfo } from './types';
 
 type VideoInfoResponse = { success: boolean; data?: VideoInfo; error?: string };
 
-export async function fetchVideoInfo(url: string): Promise<VideoInfo> {
-  const response = await fetch(`${API_BASE}/video-info`, {
+const TIKWM_ORIGIN = 'https://www.tikwm.com';
+const TIKWM_API = `${TIKWM_ORIGIN}/api/`;
+
+function hasPlayableVideo(info: VideoInfo): boolean {
+  return Boolean(info.hdVideoUrl || info.videoUrl || (info.formats && info.formats.length > 0));
+}
+
+async function fetchTikwmDirect(url: string): Promise<VideoInfo> {
+  const response = await fetch(TIKWM_API, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url }),
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ url, hd: '1' }),
   });
-  const data = await response.json() as VideoInfoResponse;
-  if (!response.ok || !data.success || !data.data) {
-    throw new Error(data.error || 'Failed to fetch video information');
+  const payload = await response.json() as {
+    code?: number;
+    msg?: string;
+    data?: {
+      id?: string;
+      title?: string;
+      duration?: number;
+      cover?: string;
+      play?: string;
+      hdplay?: string;
+      wmplay?: string;
+      images?: string[];
+      author?: { nickname?: string; unique_id?: string; avatar?: string };
+      play_count?: number;
+      digg_count?: number;
+      comment_count?: number;
+      share_count?: number;
+    };
+  };
+  if (payload.code !== 0 || !payload.data) {
+    throw new Error(payload.msg || 'Failed to fetch TikTok video');
   }
-  return data.data;
+  const v = payload.data;
+  const formatUrl = (raw?: string): string | null => {
+    if (!raw) return null;
+    if (raw.startsWith('http')) return raw;
+    return `${TIKWM_ORIGIN}${raw.startsWith('/') ? '' : '/'}${raw}`;
+  };
+  return {
+    id: v.id,
+    title: v.title,
+    cover: formatUrl(v.cover) || undefined,
+    author: {
+      name: v.author?.nickname || v.author?.unique_id || 'Unknown',
+      username: v.author?.unique_id || 'unknown',
+      avatar: formatUrl(v.author?.avatar) || undefined,
+    },
+    stats: {
+      plays: v.play_count,
+      likes: v.digg_count,
+      comments: v.comment_count,
+      shares: v.share_count,
+    },
+    videoUrl: formatUrl(v.play) || undefined,
+    hdVideoUrl: formatUrl(v.hdplay) || undefined,
+    wmVideoUrl: formatUrl(v.wmplay) || undefined,
+    images: v.images?.map((img) => formatUrl(img)).filter((x): x is string => Boolean(x)) || [],
+    platform: 'tiktok',
+    sourceUrl: url,
+  };
+}
+
+export async function fetchVideoInfo(url: string): Promise<VideoInfo> {
+  const isTikTok = detectPlatformId(url) === 'tiktok';
+  let backendError: Error | null = null;
+
+  try {
+    const response = await fetch(`${API_BASE}/video-info`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+    });
+    const data = await response.json() as VideoInfoResponse;
+    if (response.ok && data.success && data.data) {
+      // TikTok shopping-cart/ad videos lose their video stream on yt-dlp fallback (audio-only);
+      // fall back to calling tikwm directly from the user's browser IP (CORS: *).
+      if (isTikTok && !hasPlayableVideo(data.data)) {
+        try {
+          const direct = await fetchTikwmDirect(url);
+          if (hasPlayableVideo(direct)) return direct;
+        } catch {
+          // Keep original backend response if browser-direct call fails
+        }
+      }
+      return data.data;
+    }
+    backendError = new Error(data.error || 'Failed to fetch video information');
+  } catch (err) {
+    backendError = err instanceof Error ? err : new Error('Failed to fetch video information');
+  }
+
+  if (isTikTok) {
+    try {
+      return await fetchTikwmDirect(url);
+    } catch {
+      // Fall through and throw the original backend error
+    }
+  }
+  throw backendError;
 }
 
 export function getDownloadUrl(sourceUrl: string, filename: string): string {
