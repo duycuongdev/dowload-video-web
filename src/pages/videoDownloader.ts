@@ -13,8 +13,22 @@ import {
   detectPlatformId,
   type PlatformId,
 } from '../config';
-import { downloadWithPicker } from '../download';
 import type { DownloadProgress, VideoFormat, VideoInfo } from '../types';
+
+type QueueStatus = 'waiting' | 'running' | 'done' | 'error' | 'cancelled';
+
+interface DownloadQueueItem {
+  id: string;
+  title: string;
+  platform: string;
+  filename: string;
+  kind: 'direct' | 'ytdlp';
+  url: string;
+  status: QueueStatus;
+  statusText: string;
+  jobId?: string;
+  controller?: AbortController;
+}
 
 export function mountVideoDownloader(root: HTMLElement): void {
   root.innerHTML = `
@@ -70,6 +84,14 @@ export function mountVideoDownloader(root: HTMLElement): void {
     </div>
 
     <div id="result-container" class="card result-card hidden"></div>
+
+    <div id="queue-card" class="card queue-card hidden">
+      <div class="queue-header">
+        <span class="queue-title" id="queue-title">Hàng đợi tải (0)</span>
+        <button type="button" id="clear-done-btn" class="btn btn-secondary quality-btn">Xóa mục đã xong</button>
+      </div>
+      <div id="queue-list" class="queue-list"></div>
+    </div>
   `;
 
   const form = root.querySelector<HTMLFormElement>('#download-form')!;
@@ -78,6 +100,13 @@ export function mountVideoDownloader(root: HTMLElement): void {
   const loading = root.querySelector<HTMLDivElement>('#loading')!;
   const errorBox = root.querySelector<HTMLDivElement>('#error-message')!;
   const resultContainer = root.querySelector<HTMLDivElement>('#result-container')!;
+  const queueCard = root.querySelector<HTMLDivElement>('#queue-card')!;
+  const queueTitle = root.querySelector<HTMLSpanElement>('#queue-title')!;
+  const queueList = root.querySelector<HTMLDivElement>('#queue-list')!;
+  const clearDoneBtn = root.querySelector<HTMLButtonElement>('#clear-done-btn')!;
+
+  const queue: DownloadQueueItem[] = [];
+  let isProcessingQueue = false;
 
   const showError = (msg: string): void => {
     errorBox.textContent = msg;
@@ -87,6 +116,175 @@ export function mountVideoDownloader(root: HTMLElement): void {
   const hideError = (): void => {
     errorBox.classList.add('hidden');
   };
+
+  const renderQueue = (): void => {
+    if (queue.length === 0) {
+      queueCard.classList.add('hidden');
+      return;
+    }
+    queueCard.classList.remove('hidden');
+    const waitingCount = queue.filter((i) => i.status === 'waiting' || i.status === 'running').length;
+    queueTitle.textContent = `Hàng đợi tải (${waitingCount > 0 ? `${waitingCount} đang xử lý / ` : ''}${queue.length})`;
+
+    queueList.replaceChildren(
+      ...queue.map((item) => {
+        const row = document.createElement('div');
+        row.className = 'queue-item';
+
+        const main = document.createElement('div');
+        main.className = 'queue-item-main';
+
+        const name = document.createElement('div');
+        name.className = 'queue-item-name';
+        name.textContent = `${item.platform} · ${item.title}`;
+
+        const status = document.createElement('div');
+        status.className = `queue-item-status ${item.status}`;
+        status.textContent = item.statusText;
+
+        main.append(name, status);
+
+        const actions = document.createElement('div');
+        actions.className = 'queue-item-actions';
+
+        const actionBtn = document.createElement('button');
+        actionBtn.type = 'button';
+        actionBtn.className = 'btn btn-secondary quality-btn';
+        if (item.status === 'running') {
+          actionBtn.textContent = 'Hủy';
+          actionBtn.addEventListener('click', () => {
+            item.controller?.abort();
+            if (item.jobId) void cancelDownload(item.jobId);
+          });
+        } else {
+          actionBtn.textContent = 'Xóa';
+          actionBtn.addEventListener('click', () => {
+            const idx = queue.indexOf(item);
+            if (idx !== -1) {
+              queue.splice(idx, 1);
+              renderQueue();
+            }
+          });
+        }
+        actions.appendChild(actionBtn);
+        row.append(main, actions);
+        return row;
+      })
+    );
+  };
+
+  const enqueueDownload = (item: Omit<DownloadQueueItem, 'id' | 'status' | 'statusText'>): void => {
+    const newItem: DownloadQueueItem = {
+      ...item,
+      id: crypto.randomUUID(),
+      status: 'waiting',
+      statusText: 'Đang chờ trong hàng đợi...',
+    };
+    queue.push(newItem);
+    renderQueue();
+    void processNextInQueue();
+  };
+
+  const processNextInQueue = async (): Promise<void> => {
+    if (isProcessingQueue) return;
+    const next = queue.find((i) => i.status === 'waiting');
+    if (!next) return;
+
+    isProcessingQueue = true;
+    next.status = 'running';
+    next.statusText = 'Đang chuẩn bị tải...';
+    const controller = new AbortController();
+    next.controller = controller;
+    renderQueue();
+
+    let eventSource: EventSource | null = null;
+    if (next.kind === 'ytdlp' && next.jobId) {
+      eventSource = new EventSource(getProgressUrl(next.jobId));
+      eventSource.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data) as DownloadProgress;
+          if (next.status !== 'running') return;
+          if (data.phase === 'downloading') {
+            next.statusText = `Đang tải trên server... ${Math.round(data.percent ?? 0)}%`;
+            renderQueue();
+          } else if (data.phase === 'merging') {
+            next.statusText = 'Đang ghép hình & âm thanh...';
+            renderQueue();
+          }
+        } catch {
+          // ignore
+        }
+      };
+    }
+
+    try {
+      const response = await fetch(next.url, { signal: controller.signal });
+      if (!response.ok) throw new Error('Download failed');
+
+      const totalHeader = response.headers.get('content-length');
+      const total = totalHeader ? Number(totalHeader) : 0;
+      const reader = response.body?.getReader();
+
+      let blob: Blob;
+      if (reader) {
+        const chunks: BlobPart[] = [];
+        let loaded = 0;
+        let lastRender = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(value);
+            loaded += value.byteLength;
+            const now = Date.now();
+            if (now - lastRender > 250) {
+              lastRender = now;
+              next.statusText = total > 0
+                ? `Đang tải về máy... ${Math.round((loaded / total) * 100)}%`
+                : `Đang tải về máy... ${(loaded / 1048576).toFixed(1)} MB`;
+              renderQueue();
+            }
+          }
+        }
+        blob = new Blob(chunks, { type: response.headers.get('content-type') || 'video/mp4' });
+      } else {
+        blob = await response.blob();
+      }
+
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = next.filename;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+
+      next.status = 'done';
+      next.statusText = 'Hoàn tất ✓';
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        next.status = 'cancelled';
+        next.statusText = 'Đã hủy';
+      } else {
+        next.status = 'error';
+        next.statusText = 'Tải thất bại';
+      }
+    } finally {
+      eventSource?.close();
+      next.controller = undefined;
+      isProcessingQueue = false;
+      renderQueue();
+      void processNextInQueue();
+    }
+  };
+
+  clearDoneBtn.addEventListener('click', () => {
+    for (let i = queue.length - 1; i >= 0; i--) {
+      if (queue[i].status !== 'waiting' && queue[i].status !== 'running') {
+        queue.splice(i, 1);
+      }
+    }
+    renderQueue();
+  });
 
   const extractVideo = async (rawUrl: string): Promise<void> => {
     const url = rawUrl.trim();
@@ -200,14 +398,15 @@ export function mountVideoDownloader(root: HTMLElement): void {
     desc.className = 'video-desc';
     desc.textContent = video.title || 'Không có mô tả';
 
-    meta.append(authorRow, desc, createDownloadActions(video));
+    meta.append(authorRow, desc, createDownloadActions(video, badge.textContent || 'Video'));
     return meta;
   }
 
-  function createDownloadActions(video: VideoInfo): HTMLDivElement {
+  function createDownloadActions(video: VideoInfo, platformLabel: string): HTMLDivElement {
     const actions = document.createElement('div');
     actions.className = 'download-actions';
     const baseName = `${video.platform || 'video'}_${video.id || Date.now()}${DOWNLOAD_FILE_EXTENSION}`;
+    const shortTitle = (video.title || baseName).slice(0, 60);
 
     if (video.formats && video.formats.length > 0) {
       const best = video.formats[0];
@@ -215,8 +414,10 @@ export function mountVideoDownloader(root: HTMLElement): void {
       addYtdlpButton(
         actions,
         video,
+        platformLabel,
+        shortTitle,
         'best',
-        `Tải Video Chất Lượng Cao (${best.label}${bestSize ? ` · ~${bestSize}` : ''})`,
+        `Tải Video / Thêm hàng đợi (${best.label}${bestSize ? ` · ~${bestSize}` : ''})`,
         'btn-primary'
       );
 
@@ -229,6 +430,8 @@ export function mountVideoDownloader(root: HTMLElement): void {
           addYtdlpButton(
             group,
             video,
+            platformLabel,
+            shortTitle,
             fmt.formatId,
             `${fmt.label}${size ? ` (${size})` : ''}`,
             'btn-secondary quality-btn'
@@ -244,8 +447,16 @@ export function mountVideoDownloader(root: HTMLElement): void {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'btn btn-primary';
-      btn.textContent = 'Tải Video HD';
-      btn.addEventListener('click', () => runDirectDownload(getDownloadUrl(videoSource, baseName), baseName, btn));
+      btn.textContent = 'Tải Video HD (Thêm hàng đợi)';
+      btn.addEventListener('click', () => {
+        enqueueDownload({
+          title: shortTitle,
+          platform: platformLabel,
+          filename: baseName,
+          kind: 'direct',
+          url: getDownloadUrl(videoSource, baseName),
+        });
+      });
       actions.appendChild(btn);
     } else {
       const note = document.createElement('p');
@@ -260,6 +471,8 @@ export function mountVideoDownloader(root: HTMLElement): void {
   function addYtdlpButton(
     container: HTMLElement,
     video: VideoInfo,
+    platformLabel: string,
+    shortTitle: string,
     formatId: string,
     label: string,
     className: string
@@ -268,87 +481,20 @@ export function mountVideoDownloader(root: HTMLElement): void {
     btn.type = 'button';
     btn.className = `btn ${className}`;
     btn.textContent = label;
-    btn.addEventListener('click', () => runYtdlpDownload(video, formatId, label, btn));
+    btn.addEventListener('click', () => {
+      const sourceUrl = video.sourceUrl || urlInput.value.trim();
+      const jobId = crypto.randomUUID();
+      const filename = `${video.platform}_${video.id || 'video'}${DOWNLOAD_FILE_EXTENSION}`;
+      enqueueDownload({
+        title: shortTitle,
+        platform: platformLabel,
+        filename,
+        kind: 'ytdlp',
+        jobId,
+        url: getYtdlpDownloadUrl(sourceUrl, formatId, filename, jobId),
+      });
+    });
     container.appendChild(btn);
-  }
-
-  async function runDirectDownload(url: string, filename: string, btn: HTMLButtonElement): Promise<void> {
-    const orig = btn.textContent || '';
-    btn.disabled = true;
-    btn.textContent = 'Đang tải...';
-    hideError();
-
-    try {
-      await downloadWithPicker(url, filename, btn, {
-        onProgress: (p) => {
-          btn.textContent = p.percent != null
-            ? `Đang tải... ${Math.round(p.percent)}%`
-            : `Đang tải... ${((p.downloaded ?? 0) / 1048576).toFixed(1)} MB`;
-        },
-      });
-      btn.textContent = 'Đã tải xong';
-      setTimeout(() => { btn.textContent = orig; }, 2000);
-    } catch (err) {
-      if ((err as { name?: string })?.name !== 'AbortError') {
-        showError('Tải video thất bại. Vui lòng thử lại.');
-      }
-      btn.textContent = orig;
-    } finally {
-      btn.disabled = false;
-    }
-  }
-
-  async function runYtdlpDownload(
-    video: VideoInfo,
-    formatId: string,
-    origLabel: string,
-    btn: HTMLButtonElement
-  ): Promise<void> {
-    const sourceUrl = video.sourceUrl || urlInput.value.trim();
-    const jobId = crypto.randomUUID();
-    const filename = `${video.platform}_${video.id || 'video'}${DOWNLOAD_FILE_EXTENSION}`;
-    const url = getYtdlpDownloadUrl(sourceUrl, formatId, filename, jobId);
-
-    btn.disabled = true;
-    btn.textContent = 'Đang chuẩn bị...';
-    hideError();
-
-    const controller = new AbortController();
-    const source = new EventSource(getProgressUrl(jobId));
-    source.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data) as DownloadProgress;
-        if (data.phase === 'downloading') {
-          btn.textContent = `Đang tải... ${Math.round(data.percent ?? 0)}%`;
-        } else if (data.phase === 'merging') {
-          btn.textContent = 'Đang ghép video & âm thanh...';
-        }
-      } catch {
-        // ignore parse errors
-      }
-    };
-
-    try {
-      await downloadWithPicker(url, filename, btn, {
-        signal: controller.signal,
-        onProgress: (p) => {
-          btn.textContent = p.percent != null
-            ? `Đang lưu... ${Math.round(p.percent)}%`
-            : `Đang lưu... ${((p.downloaded ?? 0) / 1048576).toFixed(1)} MB`;
-        },
-      });
-      btn.textContent = 'Đã tải xong';
-      setTimeout(() => { btn.textContent = origLabel; }, 2000);
-    } catch (err) {
-      if ((err as { name?: string })?.name !== 'AbortError') {
-        showError('Tải video thất bại. Vui lòng thử lại.');
-      }
-      void cancelDownload(jobId);
-      btn.textContent = origLabel;
-    } finally {
-      source.close();
-      btn.disabled = false;
-    }
   }
 }
 

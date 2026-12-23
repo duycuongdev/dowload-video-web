@@ -2,12 +2,23 @@ import { sharpenVideoOnServer } from '../api';
 
 type SharpenMode = '1080p' | '2k' | '4k';
 type MediaKind = 'image' | 'video' | null;
+type QueueStatus = 'waiting' | 'running' | 'done' | 'skipped' | 'error' | 'cancelled';
 
 interface ModeConfig {
   id: SharpenMode;
   label: string;
   targetMaxEdge: number;
   sharpenAmount: number;
+}
+
+interface SharpenQueueItem {
+  id: string;
+  file: File;
+  mode: SharpenMode;
+  kind: 'image' | 'video';
+  status: QueueStatus;
+  statusText: string;
+  controller?: AbortController;
 }
 
 const MAX_VIDEO_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB
@@ -22,12 +33,12 @@ export function mountImageSharpener(root: HTMLElement): void {
   root.innerHTML = `
     <section class="page-header">
       <h1 class="page-title">Làm Nét</h1>
-      <p class="page-subtitle">Nâng cấp độ phân giải và làm nét ảnh, video theo chuẩn 1080p, 2K, 4K.</p>
+      <p class="page-subtitle">Nâng cấp độ phân giải và làm nét ảnh, video theo chuẩn 1080p, 2K, 4K (hỗ trợ chọn nhiều file cùng lúc).</p>
     </section>
 
     <div class="sharpen-stack">
       <div class="card dropzone-card">
-        <input type="file" id="file-input" accept="image/*,video/*" class="hidden" />
+        <input type="file" id="file-input" accept="image/*,video/*" multiple class="hidden" />
         <div id="dropzone" class="dropzone">
           <div class="dropzone-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -37,7 +48,7 @@ export function mountImageSharpener(root: HTMLElement): void {
             </svg>
           </div>
           <div class="dropzone-title">Chọn hoặc kéo thả ảnh / video vào đây</div>
-          <div class="dropzone-sub">Ảnh xử lý ngay trên máy · Video tối đa 50 MB (xuất MP4 chuẩn bằng ffmpeg)<span class="desktop-only"> · Dán ảnh bằng <kbd>Ctrl+V</kbd></span></div>
+          <div class="dropzone-sub">Chọn 1 file để xem trước · Chọn nhiều file để tự chạy hàng đợi<span class="desktop-only"> · Dán ảnh bằng <kbd>Ctrl+V</kbd></span></div>
           <div class="dropzone-actions">
             <button type="button" id="pick-file-btn" class="btn btn-primary">Chọn ảnh / video</button>
             <button type="button" id="sample-btn" class="btn btn-secondary">Thử ảnh mẫu</button>
@@ -49,7 +60,7 @@ export function mountImageSharpener(root: HTMLElement): void {
             <span id="preview-info" class="preview-info"></span>
             <div style="display:flex; gap:8px;">
               <button type="button" id="compare-btn" class="btn btn-secondary quality-btn">Giữ để xem ảnh gốc</button>
-              <button type="button" id="change-img-btn" class="btn btn-secondary quality-btn">Đổi file khác</button>
+              <button type="button" id="change-img-btn" class="btn btn-secondary quality-btn">Chọn / thêm file</button>
             </div>
           </div>
           <div class="canvas-wrap">
@@ -83,6 +94,17 @@ export function mountImageSharpener(root: HTMLElement): void {
           Tải Ảnh Đã Làm Nét
         </button>
       </div>
+
+      <div id="sharpen-queue-card" class="card queue-card hidden">
+        <div class="queue-header">
+          <span class="queue-title" id="sharpen-queue-title">Hàng đợi làm nét (0)</span>
+          <div style="display:flex; gap:6px;">
+            <button type="button" id="sharpen-add-more-btn" class="btn btn-secondary quality-btn">Thêm file</button>
+            <button type="button" id="sharpen-clear-done-btn" class="btn btn-secondary quality-btn">Xóa mục đã xong</button>
+          </div>
+        </div>
+        <div id="sharpen-queue-list" class="queue-list"></div>
+      </div>
     </div>
   `;
 
@@ -100,6 +122,11 @@ export function mountImageSharpener(root: HTMLElement): void {
   const videoProgressText = root.querySelector<HTMLSpanElement>('#video-progress-text')!;
   const cancelVideoBtn = root.querySelector<HTMLButtonElement>('#cancel-video-btn')!;
   const errorBox = root.querySelector<HTMLDivElement>('#sharpen-error')!;
+  const queueCard = root.querySelector<HTMLDivElement>('#sharpen-queue-card')!;
+  const queueTitle = root.querySelector<HTMLSpanElement>('#sharpen-queue-title')!;
+  const queueList = root.querySelector<HTMLDivElement>('#sharpen-queue-list')!;
+  const addMoreBtn = root.querySelector<HTMLButtonElement>('#sharpen-add-more-btn')!;
+  const clearDoneBtn = root.querySelector<HTMLButtonElement>('#sharpen-clear-done-btn')!;
   const canvas = root.querySelector<HTMLCanvasElement>('#output-canvas')!;
   const ctx = canvas.getContext('2d')!;
 
@@ -114,6 +141,9 @@ export function mountImageSharpener(root: HTMLElement): void {
   let originalFileName = 'media';
   let isProcessingVideo = false;
   let activeAbort: AbortController | null = null;
+
+  const queue: SharpenQueueItem[] = [];
+  let isProcessingQueue = false;
 
   const showError = (msg: string): void => {
     errorBox.textContent = msg;
@@ -142,7 +172,8 @@ export function mountImageSharpener(root: HTMLElement): void {
     isProcessingVideo = false;
   };
 
-  const getActiveMode = (): ModeConfig => MODES.find((m) => m.id === currentMode) || MODES[0];
+  const getModeConfig = (id: SharpenMode): ModeConfig => MODES.find((m) => m.id === id) || MODES[0];
+  const getActiveMode = (): ModeConfig => getModeConfig(currentMode);
 
   const calcOutputSize = (origW: number, origH: number, modeCfg: ModeConfig): { outW: number; outH: number; scale: number } => {
     const maxOrig = Math.max(origW, origH);
@@ -151,6 +182,217 @@ export function mountImageSharpener(root: HTMLElement): void {
     const outH = Math.round((origH * scale) / 2) * 2;
     return { outW, outH, scale };
   };
+
+  const renderQueue = (): void => {
+    if (queue.length === 0) {
+      queueCard.classList.add('hidden');
+      return;
+    }
+    queueCard.classList.remove('hidden');
+    const pending = queue.filter((i) => i.status === 'waiting' || i.status === 'running').length;
+    queueTitle.textContent = `Hàng đợi làm nét (${pending > 0 ? `${pending} đang xử lý / ` : ''}${queue.length})`;
+
+    queueList.replaceChildren(
+      ...queue.map((item) => {
+        const row = document.createElement('div');
+        row.className = 'queue-item';
+
+        const main = document.createElement('div');
+        main.className = 'queue-item-main';
+
+        const name = document.createElement('div');
+        name.className = 'queue-item-name';
+        const kindLabel = item.kind === 'video' ? 'Video' : 'Ảnh';
+        name.textContent = `${kindLabel} (${getModeConfig(item.mode).label}) · ${item.file.name}`;
+
+        const status = document.createElement('div');
+        const statusCls = item.status === 'skipped' ? '' : item.status;
+        status.className = `queue-item-status ${statusCls}`;
+        status.textContent = item.statusText;
+
+        main.append(name, status);
+
+        const actions = document.createElement('div');
+        actions.className = 'queue-item-actions';
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-secondary quality-btn';
+        if (item.status === 'running' && item.kind === 'video') {
+          btn.textContent = 'Hủy';
+          btn.addEventListener('click', () => item.controller?.abort());
+        } else {
+          btn.textContent = 'Xóa';
+          btn.addEventListener('click', () => {
+            const idx = queue.indexOf(item);
+            if (idx !== -1) {
+              queue.splice(idx, 1);
+              renderQueue();
+            }
+          });
+        }
+        actions.appendChild(btn);
+        row.append(main, actions);
+        return row;
+      })
+    );
+  };
+
+  const enqueueFiles = (files: File[]): void => {
+    const valid = files.filter((f) => f.type.startsWith('image/') || f.type.startsWith('video/'));
+    if (valid.length === 0) return;
+
+    valid.forEach((file) => {
+      queue.push({
+        id: crypto.randomUUID(),
+        file,
+        mode: currentMode,
+        kind: file.type.startsWith('video/') ? 'video' : 'image',
+        status: 'waiting',
+        statusText: 'Đang chờ trong hàng đợi...',
+      });
+    });
+    renderQueue();
+    void processNextInQueue();
+  };
+
+  const getVideoDimensions = (file: File): Promise<{ w: number; h: number }> =>
+    new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const v = document.createElement('video');
+      v.preload = 'metadata';
+      v.onloadedmetadata = () => {
+        const res = { w: v.videoWidth || 0, h: v.videoHeight || 0 };
+        URL.revokeObjectURL(url);
+        resolve(res);
+      };
+      v.onerror = () => {
+        URL.revokeObjectURL(url);
+        reject(new Error('Không đọc được thông tin video'));
+      };
+      v.src = url;
+    });
+
+  const sharpenImageFile = (file: File, mode: SharpenMode): Promise<void> =>
+    new Promise((resolve, reject) => {
+      const modeCfg = getModeConfig(mode);
+      const baseName = file.name.replace(/\.[^.]+$/, '') || 'image';
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Không đọc được file ảnh'));
+      reader.onload = () => {
+        const img = new Image();
+        img.onerror = () => reject(new Error('Ảnh không hợp lệ'));
+        img.onload = () => {
+          const { outW, outH } = calcOutputSize(img.naturalWidth, img.naturalHeight, modeCfg);
+          const off = document.createElement('canvas');
+          off.width = outW;
+          off.height = outH;
+          const octx = off.getContext('2d')!;
+          octx.imageSmoothingEnabled = true;
+          octx.imageSmoothingQuality = 'high';
+          octx.drawImage(img, 0, 0, outW, outH);
+          const outData = processImage(octx.getImageData(0, 0, outW, outH), mode, modeCfg.sharpenAmount);
+          octx.putImageData(outData, 0, 0);
+
+          const link = document.createElement('a');
+          link.download = `${baseName}_${mode}.png`;
+          link.href = off.toDataURL('image/png');
+          link.click();
+          resolve();
+        };
+        img.src = reader.result as string;
+      };
+      reader.readAsDataURL(file);
+    });
+
+  const processNextInQueue = async (): Promise<void> => {
+    if (isProcessingQueue) return;
+    const next = queue.find((i) => i.status === 'waiting');
+    if (!next) return;
+
+    isProcessingQueue = true;
+    next.status = 'running';
+    next.statusText = 'Đang xử lý...';
+    renderQueue();
+
+    const modeCfg = getModeConfig(next.mode);
+    const baseName = next.file.name.replace(/\.[^.]+$/, '') || 'media';
+
+    try {
+      if (next.kind === 'image') {
+        await sharpenImageFile(next.file, next.mode);
+        next.status = 'done';
+        next.statusText = 'Hoàn tất & đã tải về ✓';
+      } else {
+        if (next.file.size > MAX_VIDEO_SIZE_BYTES) {
+          next.status = 'error';
+          next.statusText = `Vượt quá giới hạn 50 MB (${(next.file.size / 1048576).toFixed(1)} MB)`;
+          return;
+        }
+        try {
+          const { w, h } = await getVideoDimensions(next.file);
+          if (w > 0 && h > 0 && Math.max(w, h) >= modeCfg.targetMaxEdge) {
+            next.status = 'skipped';
+            next.statusText = `Bỏ qua: đã đạt chuẩn ${modeCfg.label} (${w}×${h} px)`;
+            return;
+          }
+        } catch {
+          // continue and let ffmpeg validate
+        }
+
+        const controller = new AbortController();
+        next.controller = controller;
+        next.statusText = 'Đang tải video lên server... 0%';
+        renderQueue();
+
+        const blob = await sharpenVideoOnServer(
+          next.file,
+          next.mode,
+          (pct) => {
+            if (next.status !== 'running') return;
+            next.statusText = pct < 100
+              ? `Đang tải lên server... ${pct}%`
+              : 'Đang làm nét bằng ffmpeg...';
+            renderQueue();
+          },
+          controller.signal
+        );
+
+        const blobUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.download = `${baseName}_${next.mode}.mp4`;
+        link.href = blobUrl;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+
+        next.status = 'done';
+        next.statusText = 'Hoàn tất & đã tải về ✓';
+      }
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        next.status = 'cancelled';
+        next.statusText = 'Đã hủy';
+      } else {
+        next.status = 'error';
+        next.statusText = err instanceof Error ? err.message : 'Xử lý thất bại';
+      }
+    } finally {
+      next.controller = undefined;
+      isProcessingQueue = false;
+      renderQueue();
+      void processNextInQueue();
+    }
+  };
+
+  addMoreBtn.addEventListener('click', () => fileInput.click());
+  clearDoneBtn.addEventListener('click', () => {
+    for (let i = queue.length - 1; i >= 0; i--) {
+      if (queue[i].status !== 'waiting' && queue[i].status !== 'running') {
+        queue.splice(i, 1);
+      }
+    }
+    renderQueue();
+  });
 
   const setLoadedImage = (img: HTMLImageElement, name: string): void => {
     cleanupVideo();
@@ -194,23 +436,28 @@ export function mountImageSharpener(root: HTMLElement): void {
     dropzone.classList.add('hidden');
     previewStage.classList.remove('hidden');
     downloadBtn.textContent = 'Làm Nét & Tải Video';
-
+    downloadBtn.disabled = file.size > MAX_VIDEO_SIZE_BYTES;
     if (file.size > MAX_VIDEO_SIZE_BYTES) {
-      downloadBtn.disabled = true;
       showError(`Video nặng ${(file.size / 1048576).toFixed(1)} MB — vượt quá giới hạn 50 MB để xử lý trên server.`);
-    } else {
-      downloadBtn.disabled = false;
     }
   };
 
-  const loadFile = (file: File): void => {
+  const handleFilesSelected = (fileList: FileList | File[]): void => {
+    const files = Array.from(fileList).filter((f) => f.type.startsWith('image/') || f.type.startsWith('video/'));
+    if (files.length === 0) return;
+
+    // Multiple files -> queue them all sequentially; single file -> show instant preview
+    if (files.length > 1) {
+      enqueueFiles(files);
+      return;
+    }
+
+    const file = files[0];
     if (file.type.startsWith('video/')) {
       setLoadedVideo(file);
       return;
     }
-    if (!file.type.startsWith('image/')) return;
     const baseName = file.name.replace(/\.[^.]+$/, '') || 'image';
-
     const reader = new FileReader();
     reader.onload = () => {
       const img = new Image();
@@ -275,7 +522,6 @@ export function mountImageSharpener(root: HTMLElement): void {
     const origH = video.videoHeight || 720;
     const { outW, outH } = calcOutputSize(origW, origH, modeCfg);
 
-    // Display preview capped to crisp native aspect ratio
     const previewMax = 1280;
     const pScale = Math.max(origW, origH) > previewMax ? previewMax / Math.max(origW, origH) : 1;
     canvas.width = Math.round(origW * pScale);
@@ -394,8 +640,9 @@ export function mountImageSharpener(root: HTMLElement): void {
   });
 
   fileInput.addEventListener('change', () => {
-    const file = fileInput.files?.[0];
-    if (file) loadFile(file);
+    if (fileInput.files && fileInput.files.length > 0) {
+      handleFilesSelected(fileInput.files);
+    }
     fileInput.value = '';
   });
 
@@ -411,8 +658,9 @@ export function mountImageSharpener(root: HTMLElement): void {
   dropzone.addEventListener('drop', (e) => {
     e.preventDefault();
     dropzone.classList.remove('dragover');
-    const file = e.dataTransfer?.files?.[0];
-    if (file) loadFile(file);
+    if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+      handleFilesSelected(e.dataTransfer.files);
+    }
   });
 
   window.addEventListener('paste', (e) => {
@@ -422,7 +670,7 @@ export function mountImageSharpener(root: HTMLElement): void {
     for (const item of items) {
       if (item.type.startsWith('image/')) {
         const file = item.getAsFile();
-        if (file) loadFile(file);
+        if (file) handleFilesSelected([file]);
         break;
       }
     }
