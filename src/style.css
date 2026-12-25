@@ -196,7 +196,8 @@ body {
   flex-shrink: 0;
 }
 
-.input-wrap input {
+.input-wrap input,
+.input-wrap textarea {
   width: 100%;
   background: transparent;
   border: none;
@@ -205,9 +206,13 @@ body {
   font-family: inherit;
   font-size: 0.925rem;
   padding: 11px 0;
+  resize: none;
+  line-height: 1.45;
+  max-height: 140px;
 }
 
-.input-wrap input::placeholder {
+.input-wrap input::placeholder,
+.input-wrap textarea::placeholder {
   color: var(--text-dim);
 }
 
@@ -726,7 +731,8 @@ body {
     flex-direction: column;
   }
 
-  .input-wrap input {
+  .input-wrap input,
+  .input-wrap textarea {
     font-size: 16px;
     padding: 12px 0;
   }

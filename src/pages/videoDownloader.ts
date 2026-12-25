@@ -22,8 +22,9 @@ interface DownloadQueueItem {
   title: string;
   platform: string;
   filename: string;
-  kind: 'direct' | 'ytdlp';
+  kind: 'direct' | 'ytdlp' | 'resolve';
   url: string;
+  sourceUrl?: string;
   status: QueueStatus;
   statusText: string;
   jobId?: string;
@@ -44,13 +45,13 @@ export function mountVideoDownloader(root: HTMLElement): void {
             <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
             <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
           </svg>
-          <input
-            type="text"
+          <textarea
             id="url-input"
-            placeholder="Dán link video vào đây..."
+            rows="1"
+            placeholder="Dán 1 link hoặc nhiều link (mỗi dòng 1 link)..."
             required
             autocomplete="off"
-          />
+          ></textarea>
           <button type="button" id="paste-btn" class="icon-btn" title="Dán từ clipboard" aria-label="Dán từ clipboard">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
               <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path>
@@ -95,7 +96,7 @@ export function mountVideoDownloader(root: HTMLElement): void {
   `;
 
   const form = root.querySelector<HTMLFormElement>('#download-form')!;
-  const urlInput = root.querySelector<HTMLInputElement>('#url-input')!;
+  const urlInput = root.querySelector<HTMLTextAreaElement>('#url-input')!;
   const pasteBtn = root.querySelector<HTMLButtonElement>('#paste-btn')!;
   const loading = root.querySelector<HTMLDivElement>('#loading')!;
   const errorBox = root.querySelector<HTMLDivElement>('#error-message')!;
@@ -198,26 +199,56 @@ export function mountVideoDownloader(root: HTMLElement): void {
     renderQueue();
 
     let eventSource: EventSource | null = null;
-    if (next.kind === 'ytdlp' && next.jobId) {
-      eventSource = new EventSource(getProgressUrl(next.jobId));
-      eventSource.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data) as DownloadProgress;
-          if (next.status !== 'running') return;
-          if (data.phase === 'downloading') {
-            next.statusText = `Đang tải trên server... ${Math.round(data.percent ?? 0)}%`;
-            renderQueue();
-          } else if (data.phase === 'merging') {
-            next.statusText = 'Đang ghép hình & âm thanh...';
-            renderQueue();
-          }
-        } catch {
-          // ignore
-        }
-      };
-    }
 
     try {
+      // Batch-pasted URL: resolve video info right before downloading so queue stays lightweight
+      if (next.kind === 'resolve' && next.sourceUrl) {
+        next.statusText = 'Đang lấy thông tin video...';
+        renderQueue();
+        const video = await fetchVideoInfo(next.sourceUrl);
+        if (controller.signal.aborted) {
+          throw new DOMException('Cancelled', 'AbortError');
+        }
+        const platformId = (video.platform?.toLowerCase() || detectPlatformId(next.sourceUrl) || 'tiktok') as PlatformId;
+        next.platform = PLATFORM_META[platformId]?.name || video.platform || 'Video';
+        next.title = String(video.title || video.id || next.sourceUrl).slice(0, 60);
+        const baseName = `${video.platform || 'video'}_${video.id || Date.now()}${DOWNLOAD_FILE_EXTENSION}`;
+        next.filename = baseName;
+
+        if (video.formats && video.formats.length > 0) {
+          const jobId = crypto.randomUUID();
+          next.jobId = jobId;
+          next.kind = 'ytdlp';
+          next.url = getYtdlpDownloadUrl(video.sourceUrl || next.sourceUrl, 'best', baseName, jobId);
+        } else if (video.hdVideoUrl || video.videoUrl) {
+          next.kind = 'direct';
+          next.url = getDownloadUrl(video.hdVideoUrl || video.videoUrl || '', baseName);
+        } else {
+          throw new Error('Không tìm thấy luồng video để tải');
+        }
+        next.statusText = 'Đang chuẩn bị tải...';
+        renderQueue();
+      }
+
+      if (next.kind === 'ytdlp' && next.jobId) {
+        eventSource = new EventSource(getProgressUrl(next.jobId));
+        eventSource.onmessage = (event) => {
+          try {
+            const data = JSON.parse(event.data) as DownloadProgress;
+            if (next.status !== 'running') return;
+            if (data.phase === 'downloading') {
+              next.statusText = `Đang tải trên server... ${Math.round(data.percent ?? 0)}%`;
+              renderQueue();
+            } else if (data.phase === 'merging') {
+              next.statusText = 'Đang ghép hình & âm thanh...';
+              renderQueue();
+            }
+          } catch {
+            // ignore
+          }
+        };
+      }
+
       const response = await fetch(next.url, { signal: controller.signal });
       if (!response.ok) throw new Error('Download failed');
 
@@ -307,14 +338,73 @@ export function mountVideoDownloader(root: HTMLElement): void {
     }
   };
 
+  const parseUrls = (raw: string): string[] => {
+    const tokens = raw.split(/[\s,;]+/).map((t) => t.trim()).filter(Boolean);
+    const seen = new Set<string>();
+    const valid: string[] = [];
+    for (const token of tokens) {
+      if (detectPlatformId(token) && !seen.has(token)) {
+        seen.add(token);
+        valid.push(token);
+      }
+    }
+    return valid;
+  };
+
+  const autoResizeInput = (): void => {
+    urlInput.style.height = 'auto';
+    urlInput.style.height = `${Math.min(urlInput.scrollHeight, 140)}px`;
+  };
+
+  const handleInputSubmit = (rawText: string): void => {
+    const urls = parseUrls(rawText);
+    if (urls.length === 0) {
+      showError('Vui lòng nhập ít nhất 1 link hợp lệ từ TikTok, Douyin, YouTube, Facebook hoặc Instagram.');
+      return;
+    }
+
+    hideError();
+
+    // Multiple links -> push all into FIFO queue and resolve/download sequentially
+    if (urls.length > 1) {
+      resultContainer.classList.add('hidden');
+      urls.forEach((u) => {
+        const pid = detectPlatformId(u)!;
+        enqueueDownload({
+          title: u,
+          platform: PLATFORM_META[pid]?.name || pid,
+          filename: `${pid}_video${DOWNLOAD_FILE_EXTENSION}`,
+          kind: 'resolve',
+          url: '',
+          sourceUrl: u,
+        });
+      });
+      urlInput.value = '';
+      autoResizeInput();
+      return;
+    }
+
+    void extractVideo(urls[0]);
+  };
+
+  urlInput.addEventListener('input', autoResizeInput);
+
+  urlInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleInputSubmit(urlInput.value);
+    }
+  });
+
   pasteBtn.addEventListener('click', async () => {
     try {
       const text = await navigator.clipboard.readText();
       if (text) {
         urlInput.value = text;
+        autoResizeInput();
         urlInput.focus();
-        if (detectPlatformId(text.trim())) {
-          void extractVideo(text);
+        if (parseUrls(text).length > 0) {
+          handleInputSubmit(text);
         }
       }
     } catch {
@@ -324,16 +414,17 @@ export function mountVideoDownloader(root: HTMLElement): void {
 
   urlInput.addEventListener('paste', () => {
     setTimeout(() => {
+      autoResizeInput();
       const val = urlInput.value.trim();
-      if (detectPlatformId(val)) {
-        void extractVideo(val);
+      if (parseUrls(val).length > 0) {
+        handleInputSubmit(val);
       }
     }, 0);
   });
 
   form.addEventListener('submit', (e) => {
     e.preventDefault();
-    void extractVideo(urlInput.value);
+    handleInputSubmit(urlInput.value);
   });
 
   function renderResult(video: VideoInfo): void {

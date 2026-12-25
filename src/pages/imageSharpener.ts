@@ -446,8 +446,8 @@ export function mountImageSharpener(root: HTMLElement): void {
     const files = Array.from(fileList).filter((f) => f.type.startsWith('image/') || f.type.startsWith('video/'));
     if (files.length === 0) return;
 
-    // Multiple files -> queue them all sequentially; single file -> show instant preview
-    if (files.length > 1) {
+    // Multiple files (or queue already active) -> queue them all sequentially; single file -> show instant preview
+    if (files.length > 1 || queue.length > 0) {
       enqueueFiles(files);
       return;
     }
