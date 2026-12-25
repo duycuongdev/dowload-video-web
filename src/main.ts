@@ -1,15 +1,18 @@
 import './style.css';
 import { mountImageSharpener } from './pages/imageSharpener';
+import { mountMp3Converter } from './pages/mp3Converter';
 import { mountVideoDownloader } from './pages/videoDownloader';
 
-type Route = 'video' | 'sharpen';
+type Route = 'video' | 'sharpen' | 'mp3';
 
 const pageRoot = document.querySelector<HTMLElement>('#page-root')!;
 const navTabs = document.querySelectorAll<HTMLButtonElement>('.nav-tab');
 
 function getRouteFromHash(): Route {
   const hash = window.location.hash.replace(/^#\/?/, '').toLowerCase();
-  return hash === 'sharpen' ? 'sharpen' : 'video';
+  if (hash === 'sharpen') return 'sharpen';
+  if (hash === 'mp3') return 'mp3';
+  return 'video';
 }
 
 function renderRoute(route: Route): void {
@@ -19,6 +22,8 @@ function renderRoute(route: Route): void {
 
   if (route === 'sharpen') {
     mountImageSharpener(pageRoot);
+  } else if (route === 'mp3') {
+    mountMp3Converter(pageRoot);
   } else {
     mountVideoDownloader(pageRoot);
   }
@@ -33,12 +38,6 @@ navTabs.forEach((tab) => {
 
 window.addEventListener('hashchange', () => {
   renderRoute(getRouteFromHash());
-
-if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    void navigator.serviceWorker.register('/sw.js').catch(() => {});
-  });
-}
 });
 
 renderRoute(getRouteFromHash());

@@ -192,3 +192,55 @@ export function sharpenVideoOnServer(
     xhr.send(formData);
   });
 }
+
+export function convertVideoToMp3(
+  file: File,
+  bitrate: '128' | '192' | '320',
+  onUploadProgress: (percent: number) => void,
+  signal: AbortSignal
+): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${API_BASE}/convert-mp3`);
+    xhr.responseType = 'blob';
+
+    const onAbort = (): void => {
+      xhr.abort();
+      reject(new DOMException('Cancelled', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) {
+        onUploadProgress(Math.round((e.loaded / e.total) * 100));
+      }
+    };
+
+    xhr.onload = async () => {
+      signal.removeEventListener('abort', onAbort);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(xhr.response as Blob);
+        return;
+      }
+      let message = 'Chuyển đổi MP3 thất bại. Vui lòng thử lại.';
+      try {
+        const text = await (xhr.response as Blob).text();
+        const json = JSON.parse(text) as { error?: string };
+        if (json.error) message = json.error;
+      } catch {
+        // ignore parse error
+      }
+      reject(new Error(message));
+    };
+
+    xhr.onerror = () => {
+      signal.removeEventListener('abort', onAbort);
+      reject(new Error('Lỗi kết nối tới server. Vui lòng thử lại.'));
+    };
+
+    const formData = new FormData();
+    formData.append('video', file);
+    formData.append('bitrate', bitrate);
+    xhr.send(formData);
+  });
+}
