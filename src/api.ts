@@ -78,7 +78,13 @@ export async function fetchVideoInfo(url: string): Promise<VideoInfo> {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url }),
     });
-    const data = await response.json() as VideoInfoResponse;
+    const text = await response.text();
+    let data: VideoInfoResponse = { success: false };
+    try {
+      data = text ? (JSON.parse(text) as VideoInfoResponse) : { success: false };
+    } catch {
+      data = { success: false, error: `Server trả về dữ liệu không hợp lệ (HTTP ${response.status})` };
+    }
     if (response.ok && data.success && data.data) {
       // TikTok shopping-cart/ad videos lose their video stream on yt-dlp fallback (audio-only);
       // fall back to calling tikwm directly from the user's browser IP (CORS: *).
@@ -92,7 +98,7 @@ export async function fetchVideoInfo(url: string): Promise<VideoInfo> {
       }
       return data.data;
     }
-    backendError = new Error(data.error || 'Failed to fetch video information');
+    backendError = new Error(data.error || `Không kết nối được server API (HTTP ${response.status}).`);
   } catch (err) {
     backendError = err instanceof Error ? err : new Error('Failed to fetch video information');
   }
