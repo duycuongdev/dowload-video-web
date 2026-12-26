@@ -1,4 +1,4 @@
-const CACHE_NAME = 'videosave-v16';
+const CACHE_NAME = 'videosave-v17';
 const SHELL_ASSETS = ['/', '/index.html', '/favicon.svg', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {

@@ -27,6 +27,8 @@ async function fetchTikwmDirect(url: string): Promise<VideoInfo> {
       play?: string;
       hdplay?: string;
       wmplay?: string;
+      size?: number;
+      hd_size?: number;
       images?: string[];
       author?: { nickname?: string; unique_id?: string; avatar?: string };
       play_count?: number;
@@ -44,6 +46,12 @@ async function fetchTikwmDirect(url: string): Promise<VideoInfo> {
     if (raw.startsWith('http')) return raw;
     return `${TIKWM_ORIGIN}${raw.startsWith('/') ? '' : '/'}${raw}`;
   };
+  const playUrl = formatUrl(v.play);
+  const hdUrl = formatUrl(v.hdplay);
+  const playSize = Number(v.size) || 0;
+  const hdSize = Number(v.hd_size) || 0;
+  const bestUrl = playUrl && playSize > hdSize ? playUrl : (hdUrl || playUrl);
+
   return {
     id: v.id,
     title: v.title,
@@ -59,8 +67,8 @@ async function fetchTikwmDirect(url: string): Promise<VideoInfo> {
       comments: v.comment_count,
       shares: v.share_count,
     },
-    videoUrl: formatUrl(v.play) || undefined,
-    hdVideoUrl: formatUrl(v.hdplay) || undefined,
+    videoUrl: playUrl || undefined,
+    hdVideoUrl: bestUrl || undefined,
     wmVideoUrl: formatUrl(v.wmplay) || undefined,
     images: v.images?.map((img) => formatUrl(img)).filter((x): x is string => Boolean(x)) || [],
     platform: 'tiktok',
