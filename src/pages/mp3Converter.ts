@@ -1,29 +1,23 @@
 import { convertVideoToMp3 } from '../api';
 
-type Mp3Bitrate = '128' | '192' | '320';
 type QueueStatus = 'waiting' | 'running' | 'done' | 'error' | 'cancelled';
 
 interface Mp3QueueItem {
   id: string;
   file: File;
-  bitrate: Mp3Bitrate;
   status: QueueStatus;
   statusText: string;
   controller?: AbortController;
 }
 
 const MAX_VIDEO_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB
-const BITRATES: Array<{ id: Mp3Bitrate; label: string }> = [
-  { id: '128', label: '128 kbps' },
-  { id: '192', label: '192 kbps' },
-  { id: '320', label: '320 kbps' },
-];
+const BEST_MP3_BITRATE = '320' as const;
 
 export function mountMp3Converter(root: HTMLElement): void {
   root.innerHTML = `
     <section class="page-header">
       <h1 class="page-title">MP4 → MP3</h1>
-      <p class="page-subtitle">Tách âm thanh chất lượng cao từ video (hỗ trợ chọn nhiều file vào hàng đợi, không lưu file trên server).</p>
+      <p class="page-subtitle">Tách âm thanh chất lượng cao nhất (320 kbps) từ video, không lưu file trên server.</p>
     </section>
 
     <div class="sharpen-stack">
@@ -38,26 +32,11 @@ export function mountMp3Converter(root: HTMLElement): void {
             </svg>
           </div>
           <div class="dropzone-title">Chọn hoặc kéo thả video cần tách MP3</div>
-          <div class="dropzone-sub">Hỗ trợ MP4, MOV, WebM, MKV · Tối đa 50 MB / file · Chọn nhiều file cùng lúc</div>
+          <div class="dropzone-sub">Hỗ trợ MP4, MOV, WebM, MKV · Tối đa 50 MB / file · Tự xuất MP3 320 kbps</div>
           <div class="dropzone-actions">
             <button type="button" id="mp3-pick-btn" class="btn btn-primary">Chọn video</button>
           </div>
         </div>
-      </div>
-
-      <div class="card sharpen-bar">
-        <div class="quality-bar-left">
-          <span class="quality-bar-label">CHẤT LƯỢNG MP3</span>
-          <div class="mode-pills" id="mp3-bitrate-grid">
-            ${BITRATES.map(
-              (b) => `
-              <button type="button" class="mode-pill${b.id === '192' ? ' active' : ''}" data-bitrate="${b.id}">
-                ${b.label}
-              </button>`
-            ).join('')}
-          </div>
-        </div>
-        <span class="preview-info">Tự động chuyển đổi &amp; tải về khi thêm file</span>
       </div>
 
       <div id="mp3-queue-card" class="card queue-card hidden">
@@ -76,14 +55,12 @@ export function mountMp3Converter(root: HTMLElement): void {
   const fileInput = root.querySelector<HTMLInputElement>('#mp3-file-input')!;
   const dropzone = root.querySelector<HTMLDivElement>('#mp3-dropzone')!;
   const pickBtn = root.querySelector<HTMLButtonElement>('#mp3-pick-btn')!;
-  const bitrateGrid = root.querySelector<HTMLDivElement>('#mp3-bitrate-grid')!;
   const queueCard = root.querySelector<HTMLDivElement>('#mp3-queue-card')!;
   const queueTitle = root.querySelector<HTMLSpanElement>('#mp3-queue-title')!;
   const queueList = root.querySelector<HTMLDivElement>('#mp3-queue-list')!;
   const addMoreBtn = root.querySelector<HTMLButtonElement>('#mp3-add-more-btn')!;
   const clearDoneBtn = root.querySelector<HTMLButtonElement>('#mp3-clear-done-btn')!;
 
-  let currentBitrate: Mp3Bitrate = '192';
   const queue: Mp3QueueItem[] = [];
   let isProcessing = false;
 
@@ -106,7 +83,7 @@ export function mountMp3Converter(root: HTMLElement): void {
 
         const name = document.createElement('div');
         name.className = 'queue-item-name';
-        name.textContent = `${item.bitrate} kbps · ${item.file.name}`;
+        name.textContent = item.file.name;
 
         const status = document.createElement('div');
         status.className = `queue-item-status ${item.status}`;
@@ -148,7 +125,6 @@ export function mountMp3Converter(root: HTMLElement): void {
       queue.push({
         id: crypto.randomUUID(),
         file,
-        bitrate: currentBitrate,
         status: 'waiting',
         statusText: 'Đang chờ trong hàng đợi...',
       });
@@ -183,12 +159,12 @@ export function mountMp3Converter(root: HTMLElement): void {
 
       const blob = await convertVideoToMp3(
         next.file,
-        next.bitrate,
+        BEST_MP3_BITRATE,
         (pct) => {
           if (next.status !== 'running') return;
           next.statusText = pct < 100
             ? `Đang tải lên server... ${pct}%`
-            : 'Đang tách âm thanh MP3 bằng ffmpeg...';
+            : 'Đang tách âm thanh MP3 320 kbps bằng ffmpeg...';
           renderQueue();
         },
         controller.signal
@@ -218,14 +194,6 @@ export function mountMp3Converter(root: HTMLElement): void {
       void processNext();
     }
   };
-
-  bitrateGrid.addEventListener('click', (e) => {
-    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('.mode-pill');
-    if (!btn) return;
-    bitrateGrid.querySelectorAll('.mode-pill').forEach((b) => b.classList.remove('active'));
-    btn.classList.add('active');
-    currentBitrate = btn.dataset.bitrate as Mp3Bitrate;
-  });
 
   pickBtn.addEventListener('click', (e) => {
     e.stopPropagation();
