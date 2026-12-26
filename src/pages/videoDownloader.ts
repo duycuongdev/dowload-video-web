@@ -219,7 +219,7 @@ export function mountVideoDownloader(root: HTMLElement): void {
           const jobId = crypto.randomUUID();
           next.jobId = jobId;
           next.kind = 'ytdlp';
-          next.url = getYtdlpDownloadUrl(video.sourceUrl || next.sourceUrl, 'best', baseName, jobId);
+          next.url = getYtdlpDownloadUrl(video.sourceUrl || next.sourceUrl, video.formats[0].formatId || 'best', baseName, jobId);
         } else if (video.hdVideoUrl || video.videoUrl) {
           next.kind = 'direct';
           next.url = getDownloadUrl(video.hdVideoUrl || video.videoUrl || '', baseName);
@@ -507,7 +507,7 @@ export function mountVideoDownloader(root: HTMLElement): void {
         video,
         platformLabel,
         shortTitle,
-        'best',
+        best.formatId || 'best',
         `Tải Video / Thêm hàng đợi (${best.label}${bestSize ? ` · ~${bestSize}` : ''})`,
         'btn-primary'
       );
