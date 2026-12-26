@@ -6,9 +6,10 @@ Giao diện web & PWA của **VideoSave** — tải video đa nền tảng và l
 - **Repository:** https://github.com/duycuongdev/dowload-video-web
 
 ## Tính năng
-- **Tải Video**: TikTok, Douyin, YouTube, Facebook, Instagram — dán link tự động xem trước và tải chất lượng cao.
-- **Làm Nét Ảnh**: Xử lý 100% trên trình duyệt (`1080`, `2K`, `4K`), so sánh trước/sau trực tiếp, hỗ trợ kéo thả và dán ảnh bằng `Ctrl+V`.
-- **Làm Nét Video**: Gửi tới backend `ffmpeg` (giới hạn `50 MB`), tự động kiểm tra và báo ngay nếu video gốc đã đạt chuẩn độ phân giải đã chọn.
+- **Tải Video**: TikTok, Douyin, YouTube, Facebook, Instagram — dán **1 link** (xem trước + chọn chất lượng) hoặc **nhiều link cùng lúc** (mỗi dòng 1 link) để tự chạy hàng đợi tuần tự (FIFO).
+  - Tự động chọn luồng TikTok có bitrate/dung lượng cao nhất và fallback gọi thẳng `tikwm.com` khi video gắn giỏ hàng hoặc backend bị chặn `403`.
+- **Làm Nét**: Chọn/kéo thả 1 hoặc **nhiều ảnh & video** (`1080`, `2K`, `4K`) — ảnh xử lý 100% trên trình duyệt, video xử lý bằng `ffmpeg` thật (tự bỏ qua nếu video gốc đã đạt chuẩn).
+- **MP4 → MP3**: Kéo thả 1 hoặc nhiều video vào hàng đợi, tự động tách âm thanh chuẩn **MP3 `320 kbps`**.
 - **PWA & Mobile UI**: Cài đặt trực tiếp ra màn hình chính, thanh điều hướng cố định dưới đáy trên màn hình điện thoại (`<= 600px`).
 
 ## Chạy ở máy local
