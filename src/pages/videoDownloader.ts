@@ -24,6 +24,7 @@ interface DownloadQueueItem {
   filename: string;
   kind: 'direct' | 'ytdlp' | 'resolve';
   url: string;
+  directFallbackUrl?: string;
   sourceUrl?: string;
   status: QueueStatus;
   statusText: string;
@@ -222,7 +223,8 @@ export function mountVideoDownloader(root: HTMLElement): void {
           next.url = getYtdlpDownloadUrl(video.sourceUrl || next.sourceUrl, video.formats[0].formatId || 'best', baseName, jobId);
         } else if (video.hdVideoUrl || video.videoUrl) {
           next.kind = 'direct';
-          next.url = getDownloadUrl(video.hdVideoUrl || video.videoUrl || '', baseName);
+          next.directFallbackUrl = video.hdVideoUrl || video.videoUrl || '';
+          next.url = getDownloadUrl(next.directFallbackUrl, baseName);
         } else {
           throw new Error('Không tìm thấy luồng video để tải');
         }
@@ -249,7 +251,10 @@ export function mountVideoDownloader(root: HTMLElement): void {
         };
       }
 
-      const response = await fetch(next.url, { signal: controller.signal });
+      let response = await fetch(next.url, { signal: controller.signal });
+      if (!response.ok && next.kind === 'direct' && next.directFallbackUrl) {
+        response = await fetch(next.directFallbackUrl, { signal: controller.signal });
+      }
       if (!response.ok) throw new Error('Download failed');
 
       const totalHeader = response.headers.get('content-length');
@@ -546,6 +551,7 @@ export function mountVideoDownloader(root: HTMLElement): void {
           filename: baseName,
           kind: 'direct',
           url: getDownloadUrl(videoSource, baseName),
+          directFallbackUrl: videoSource,
         });
       });
       actions.appendChild(btn);
